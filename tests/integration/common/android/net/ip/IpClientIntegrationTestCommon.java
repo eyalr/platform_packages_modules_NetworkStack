@@ -5199,6 +5199,60 @@ public abstract class IpClientIntegrationTestCommon {
                 IpClient.DEFAULT_BEFORE_IPV6_PROV_MAX_DTIM_MULTIPLIER);
     }
 
+    @Test
+    @IgnoreUpTo(Build.VERSION_CODES.TIRAMISU)
+    @SignatureRequiredTest(reason = "Needs a mock AlarmManager and access to the IpClient handler")
+    public void testMaxDtimMultiplier_SlaacGraceAlarmLifecycle() throws Exception {
+        final int delayMs = 60_000;
+        setDeviceConfigProperty(IpClient.CONFIG_INITIAL_PROVISIONING_DTIM_DELAY_MS, delayMs);
+        setDhcpFeatures(false /* isDhcpIpConflictDetectEnabled */);
+        final ProvisioningConfiguration config = new ProvisioningConfiguration.Builder()
+                .withoutIpReachabilityMonitor()
+                .withLayer2Information(new Layer2Information(TEST_L2KEY, TEST_CLUSTER,
+                        MacAddress.fromString(TEST_DEFAULT_BSSID)))
+                .build();
+        final long beforeStart = SystemClock.elapsedRealtime();
+        startIpClientProvisioning(config);
+        handleDhcpPackets(true /* isSuccessLease */, TEST_LEASE_DURATION_S,
+                false /* shouldReplyRapidCommitAck */, TEST_DEFAULT_MTU,
+                null /* captivePortalApiUrl */);
+        verify(mCb, timeout(TEST_TIMEOUT_MS)).onProvisioningSuccess(any());
+
+        final InOrder inOrder = inOrder(mAlarm);
+        final ArgumentCaptor<Long> deadline = ArgumentCaptor.forClass(Long.class);
+        final ArgumentCaptor<OnAlarmListener> listener =
+                ArgumentCaptor.forClass(OnAlarmListener.class);
+        final String alarmTag = "IpClient." + mIfaceName + ".DTIM_GRACE_EXPIRY";
+        final Handler handler = mIpc.getHandler();
+        inOrder.verify(mAlarm, timeout(TEST_TIMEOUT_MS)).setExact(
+                eq(AlarmManager.ELAPSED_REALTIME), deadline.capture(), eq(alarmTag),
+                listener.capture(), eq(handler));
+        final long graceEnd = deadline.getValue();
+        final OnAlarmListener oldAlarm = listener.getValue();
+        assertTrue(graceEnd >= beforeStart + delayMs);
+        assertTrue(graceEnd <= SystemClock.elapsedRealtime() + delayMs);
+
+        mIIpClient.setMulticastFilter(false);
+        expectAlarmCancelled(inOrder, oldAlarm);
+        mIIpClient.setMulticastFilter(true);
+        inOrder.verify(mAlarm, timeout(TEST_TIMEOUT_MS)).setExact(
+                eq(AlarmManager.ELAPSED_REALTIME), eq(graceEnd), eq(alarmTag),
+                listener.capture(), eq(handler));
+        final OnAlarmListener newAlarm = listener.getValue();
+        assertNotEquals(oldAlarm, newAlarm);
+
+        handler.post(oldAlarm::onAlarm);
+        HandlerUtils.waitForIdle(handler, TEST_TIMEOUT_MS);
+        verify(mAlarm, times(2)).setExact(eq(AlarmManager.ELAPSED_REALTIME), anyLong(),
+                eq(alarmTag), any(OnAlarmListener.class), eq(handler));
+        verify(mCb, never()).setMaxDtimMultiplier(
+                IpClient.DEFAULT_IPV4_ONLY_NETWORK_MAX_DTIM_MULTIPLIER);
+
+        mIIpClient.stop();
+        expectAlarmCancelled(inOrder, newAlarm);
+        verify(mCb, timeout(TEST_TIMEOUT_MS)).setMaxDtimMultiplier(DTIM_MULTIPLIER_RESET);
+    }
+
     private void runDualStackNetworkDtimMultiplierSetting(final InOrder inOrder) throws Exception {
         doDualStackProvisioning();
         inOrder.verify(mCb).setMaxDtimMultiplier(

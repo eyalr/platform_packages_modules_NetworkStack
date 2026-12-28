@@ -99,6 +99,7 @@ import static com.android.networkstack.util.NetworkStackUtils.macAddressToEui64;
 import static com.android.server.util.PermissionUtil.enforceNetworkStackCallingPermission;
 
 import android.annotation.Hide;
+import android.app.AlarmManager;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
 import android.content.Context;
@@ -821,6 +822,7 @@ public class IpClient extends StateMachine {
     private final ConnectivityManager mCm;
     private final INetd mNetd;
     private final IpClientLinkObserver mLinkObserver;
+    private final AlarmManager mAlarmManager;
     private final WakeupMessage mProvisioningTimeoutAlarm;
     private final WakeupMessage mDhcpActionTimeoutAlarm;
     private final SharedLog mLog;
@@ -883,7 +885,9 @@ public class IpClient extends StateMachine {
     private int mCreatorUid; // Uid of app creating the wifi configuration
     private boolean mMulticastFiltering;
     private long mStartTimeMillis;
-    private long mIPv6ProvisioningDtimGracePeriodMillis;
+    private long mIpv6DtimGracePeriodEndMs;
+    @Nullable
+    private AlarmManager.OnAlarmListener mIpv6DtimGracePeriodAlarm;
     private MacAddress mCurrentBssid;
     private boolean mHasDisabledAcceptRaDefrtrOnProvLoss;
     private Integer mDadTransmits = null;
@@ -1319,6 +1323,7 @@ public class IpClient extends StateMachine {
         mLinkProperties = new LinkProperties();
         mLinkProperties.setInterfaceName(mInterfaceName);
 
+        mAlarmManager = (AlarmManager) mContext.getSystemService(Context.ALARM_SERVICE);
         mProvisioningTimeoutAlarm = new WakeupMessage(mContext, getHandler(),
                 mTag + ".EVENT_PROVISIONING_TIMEOUT", EVENT_PROVISIONING_TIMEOUT);
         mDhcpActionTimeoutAlarm = new WakeupMessage(mContext, getHandler(),
@@ -2675,6 +2680,8 @@ public class IpClient extends StateMachine {
         maybeSaveNetworkToIpMemoryStore();
 
         dispatchCallback(delta, newLp);
+        // The ensuing netlink update can match the LinkProperties already installed here.
+        updateMaxDtimMultiplier();
     }
 
     private void handleIPv4Failure() {
@@ -3209,7 +3216,6 @@ public class IpClient extends StateMachine {
             if (mMaxDtimMultiplier != DTIM_MULTIPLIER_RESET) {
                 mCallback.setMaxDtimMultiplier(DTIM_MULTIPLIER_RESET);
                 mMaxDtimMultiplier = DTIM_MULTIPLIER_RESET;
-                mIPv6ProvisioningDtimGracePeriodMillis = 0;
             }
         }
 
@@ -3515,19 +3521,17 @@ public class IpClient extends StateMachine {
             // There is no need to temporarily lower the DTIM multiplier in IPv6 link-local
             // only mode or when IPv6 is disabled.
             if (mConfiguration.mIPv6ProvisioningMode == PROV_IPV6_SLAAC) {
-                // Send a delay message to wait for IP provisioning to complete eventually and
-                // set the specific DTIM multiplier by checking the target network type.
                 final int delay = mDependencies.getDeviceConfigPropertyInt(
                         CONFIG_INITIAL_PROVISIONING_DTIM_DELAY_MS,
                         DEFAULT_INITIAL_PROVISIONING_DTIM_DELAY_MS);
-                mIPv6ProvisioningDtimGracePeriodMillis = mStartTimeMillis + delay;
-                sendMessageDelayed(CMD_SET_DTIM_MULTIPLIER_AFTER_DELAY, delay);
+                mIpv6DtimGracePeriodEndMs = mStartTimeMillis + delay;
             }
         }
 
         @Override
         public void exit() {
             mProvisioningTimeoutAlarm.cancel();
+            mIpv6DtimGracePeriodEndMs = 0;
             mCurrentApfCapabilities = null;
 
             // Record metrics information once this provisioning has completed due to certain
@@ -3717,10 +3721,18 @@ public class IpClient extends StateMachine {
                 enqueueJumpToStoppingState(DisconnectCode.DC_ERROR_STARTING_IPREACHABILITYMONITOR);
                 return;
             }
+
+            if (mConfiguration.mIPv6ProvisioningMode == PROV_IPV6_SLAAC) {
+                // Use the original deadline after preconnection or address clearing.
+                sendMessageDelayed(CMD_SET_DTIM_MULTIPLIER_AFTER_DELAY,
+                        Math.max(0, mIpv6DtimGracePeriodEndMs - SystemClock.elapsedRealtime()));
+            }
         }
 
         @Override
         public void exit() {
+            removeMessages(CMD_SET_DTIM_MULTIPLIER_AFTER_DELAY);
+            cancelDtimGracePeriodAlarm();
             stopDhcpAction();
 
             if (mIpv6AutoconfTimeoutAlarm != null) {
@@ -4218,12 +4230,54 @@ public class IpClient extends StateMachine {
      * Some implementations may apply an additional cap to wakeup interval in the case of 1).
      */
     private void updateMaxDtimMultiplier() {
-        int multiplier = deriveDtimMultiplier();
-        if (mMaxDtimMultiplier == multiplier) return;
+        final boolean hasIpv4Addr = mLinkProperties.hasIpv4Address();
+        // A ULA indicates IPv6 connectivity even without a global IPv6 address.
+        final boolean hasIpv6Addr = hasIpv6Address(mLinkProperties);
+        final boolean inGracePeriod = SystemClock.elapsedRealtime() < mIpv6DtimGracePeriodEndMs;
+        final int multiplier = deriveDtimMultiplier(hasIpv4Addr, hasIpv6Addr, inGracePeriod);
+        if (mMaxDtimMultiplier != multiplier) {
+            mMaxDtimMultiplier = multiplier;
+            log("set max DTIM multiplier to " + multiplier);
+            mCallback.setMaxDtimMultiplier(multiplier);
+        }
 
-        mMaxDtimMultiplier = multiplier;
-        log("set max DTIM multiplier to " + multiplier);
-        mCallback.setMaxDtimMultiplier(multiplier);
+        if (!inGracePeriod && mIpv6DtimGracePeriodEndMs != 0) {
+            mIpv6DtimGracePeriodEndMs = 0;
+            removeMessages(CMD_SET_DTIM_MULTIPLIER_AFTER_DELAY);
+        }
+        if (inGracePeriod && mMulticastFiltering && hasIpv4Addr && !hasIpv6Addr) {
+            maybeScheduleDtimGracePeriodAlarm();
+        } else {
+            cancelDtimGracePeriodAlarm();
+        }
+    }
+
+    private void maybeScheduleDtimGracePeriodAlarm() {
+        if (mIpv6DtimGracePeriodAlarm != null || mCurrentBssid == null || !SdkLevel.isAtLeastU()) {
+            return;
+        }
+
+        // Once IPv4 is configured, expiry can raise its cap if IPv6 has not arrived. The
+        // non-wakeup alarm follows the elapsed deadline across suspend. Keep the Handler
+        // message as a fallback because AlarmManager may defer non-wakeup alarms.
+        mIpv6DtimGracePeriodAlarm = new AlarmManager.OnAlarmListener() {
+            @Override
+            public void onAlarm() {
+                // An older listener may already be queued when the alarm is canceled.
+                if (mIpv6DtimGracePeriodAlarm != this) return;
+                mIpv6DtimGracePeriodAlarm = null;
+                updateMaxDtimMultiplier();
+            }
+        };
+        mAlarmManager.setExact(AlarmManager.ELAPSED_REALTIME, mIpv6DtimGracePeriodEndMs,
+                mTag + ".DTIM_GRACE_EXPIRY", mIpv6DtimGracePeriodAlarm, getHandler());
+    }
+
+    private void cancelDtimGracePeriodAlarm() {
+        if (mIpv6DtimGracePeriodAlarm == null) return;
+        final AlarmManager.OnAlarmListener alarm = mIpv6DtimGracePeriodAlarm;
+        mIpv6DtimGracePeriodAlarm = null;
+        mAlarmManager.cancel(alarm);
     }
 
     /**
@@ -4242,20 +4296,14 @@ public class IpClient extends StateMachine {
                 });
     }
 
-    private int deriveDtimMultiplier() {
-        final boolean hasIpv4Addr = mLinkProperties.hasIpv4Address();
-        // For a host in the network that has only ULA and link-local but no GUA, consider
-        // that it also has IPv6 connectivity. LinkProperties#isIpv6Provisioned only returns
-        // true when it has a GUA, so we cannot use it for IPv6-only network case.
-        final boolean hasIpv6Addr = hasIpv6Address(mLinkProperties);
-
+    private int deriveDtimMultiplier(boolean hasIpv4Addr, boolean hasIpv6Addr,
+            boolean inGracePeriod) {
         final int multiplier;
         if (!mMulticastFiltering) {
             multiplier = mDependencies.getDeviceConfigPropertyInt(
                     CONFIG_MULTICAST_LOCK_MAX_DTIM_MULTIPLIER,
                     DEFAULT_MULTICAST_LOCK_MAX_DTIM_MULTIPLIER);
-        } else if (!hasIpv6Addr
-                && (SystemClock.elapsedRealtime() < mIPv6ProvisioningDtimGracePeriodMillis)) {
+        } else if (!hasIpv6Addr && inGracePeriod) {
             // IPv6 provisioning may or may not complete soon in the future, we don't know when
             // it will complete, however, setting multiplier to a high value will cause higher
             // RA packet loss, that increases the overall IPv6 provisioning latency. So just set
