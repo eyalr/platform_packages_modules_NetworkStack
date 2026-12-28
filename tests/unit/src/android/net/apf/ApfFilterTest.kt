@@ -24,6 +24,8 @@ import android.net.NattKeepalivePacketDataParcelable
 import android.net.TcpKeepalivePacketDataParcelable
 import android.net.apf.ApfConstants.ETH_MULTICAST_MDNS_V4_MAC_ADDRESS
 import android.net.apf.ApfConstants.ETH_MULTICAST_MDNS_V6_MAC_ADDRESS
+import android.net.apf.ApfConstants.ICMP6_RA_OPTION_OFFSET
+import android.net.apf.ApfConstants.IPV6_PAYLOAD_LEN_OFFSET
 import android.net.apf.ApfCounterTracker.Counter.DROPPED_ARP_NON_IPV4
 import android.net.apf.ApfCounterTracker.Counter.DROPPED_ARP_OTHER_HOST
 import android.net.apf.ApfCounterTracker.Counter.DROPPED_ARP_REPLY_SPA_NO_HOST
@@ -4427,7 +4429,7 @@ class ApfFilterTest {
             lp.addLinkAddress(LinkAddress(InetAddress.getByAddress(addr), 64))
         }
         apfFilter.setLinkProperties(lp)
-        var program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+        ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
         val ra1 = """
             333300000001AEBCB5DBD73D86DD6006040000483AFFFE80000000000000148EB886702C4958FF0
             200000000000000000000000000018600A212000200000000000000000000030440C00000070800
@@ -4435,16 +4437,77 @@ class ApfFilterTest {
             101AEBCB5DBD73DA3E2806D192AD1DCFDDE15A1FB7CB0706412244283C86C8297229037AF0D1505
         """.replace("\\s+".toRegex(), "").trim()
         val ra1Bytes = HexDump.hexStringToByteArray(ra1)
+        val payloadLength = ByteBuffer.wrap(ra1Bytes).getShort(IPV6_PAYLOAD_LEN_OFFSET).toInt()
+        val packetLength = ETHER_HEADER_LEN + IPV6_HEADER_LEN + payloadLength
+        val unpadded = ra1Bytes.copyOf(packetLength)
+        val differentlyPadded = unpadded + byteArrayOf(0x55, 0x66)
+        val truncated = unpadded.copyOf(packetLength - 1)
+
+        // A capture ending at an option boundary is still truncated if bytes are missing.
+        val missingLastOption = unpadded.copyOf(packetLength - 8)
+        apfFilter.processRawPacket(missingLastOption, missingLastOption.size)
+        verify(apfController, never()).installPacketFilter(any(), any())
+
         apfFilter.processRawPacket(ra1Bytes, ra1Bytes.size)
+        val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
 
-        program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+        for (duplicate in listOf(ra1Bytes, unpadded, differentlyPadded)) {
+            ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, program, duplicate, DROPPED_RA)
+            apfFilter.processRawPacket(duplicate, duplicate.size)
+        }
+        verify(apfController, never()).installPacketFilter(any(), any())
+        ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, program, truncated, PASSED_RA)
 
-        ApfTestHelpers.verifyProgramRun(
-            apfInterpreterVersion,
-            program,
-            ra1Bytes,
-            DROPPED_RA
+        // Keep the same frame size but replace some padding with an option inside the IPv6 packet.
+        val additionalOption = ra1Bytes.copyOf()
+        ByteBuffer.wrap(additionalOption)
+            .putShort(IPV6_PAYLOAD_LEN_OFFSET, (payloadLength + 8).toShort())
+        additionalOption[packetLength] = 0xfd.toByte()
+        additionalOption[packetLength + 1] = 1
+        ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, program, additionalOption, PASSED_RA)
+    }
+
+    @Test
+    fun testRaFilterIgnoreReserved2InPrefixInformationOption() {
+        val apfFilter = getApfFilter()
+        ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 2)
+        val pioRa = HexDump.hexStringToByteArray("""
+            333300000001aebcb5dbd73d86dd
+            6006040000383afffe80000000000000148eb886702c4958ff020000000000000000000000000001
+            8600a50d000007080000000000000000
+            030440c0000007080000070800000000fdda4d9cffbbaf4f0000000000000000
+            fd01000000000000
+        """.replace("\\s+".toRegex(), "").trim())
+        val pioOffset = ICMP6_RA_OPTION_OFFSET
+        val invalidPioLength = pioRa.copyOf().apply { this[pioOffset + 1] = 5 }
+        apfFilter.processRawPacket(invalidPioLength, invalidPioLength.size)
+        verify(apfController, never()).installPacketFilter(any(), any())
+
+        apfFilter.processRawPacket(pioRa, pioRa.size)
+        val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+        val reserved2Changed = pioRa.copyOf()
+        ByteBuffer.wrap(reserved2Changed).putInt(pioOffset + 12, 0x12345678)
+        for (duplicate in listOf(reserved2Changed, reserved2Changed + byteArrayOf(1))) {
+            ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, program, duplicate, DROPPED_RA)
+            apfFilter.processRawPacket(duplicate, duplicate.size)
+        }
+        verify(apfController, never()).installPacketFilter(any(), any())
+
+        val prefixChanged = reserved2Changed.copyOf().apply { this[pioOffset + 31] = 1 }
+        val prefixLengthChanged = reserved2Changed.copyOf().apply { this[pioOffset + 2] = 63 }
+        val flagsChanged = reserved2Changed.copyOf().apply { this[pioOffset + 3] = 0xd0.toByte() }
+        val withdrawn = reserved2Changed.copyOf().apply {
+            // Set both the valid and preferred lifetimes to zero.
+            ByteBuffer.wrap(this).putLong(pioOffset + 4, 0L)
+        }
+        // The last byte is in the ignored body of an unknown option but is still required.
+        val truncated = reserved2Changed.copyOf(reserved2Changed.size - 1)
+        val passes = listOf(
+            prefixChanged, prefixLengthChanged, flagsChanged, withdrawn, invalidPioLength, truncated
         )
+        for (update in passes) {
+            ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, program, update, PASSED_RA)
+        }
     }
 
     @Test

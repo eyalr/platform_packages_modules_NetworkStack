@@ -100,7 +100,6 @@ import static android.net.apf.ApfConstants.IPV6_ALL_NODES_ADDRESS;
 import static android.net.apf.ApfConstants.IPV6_DEST_ADDR_OFFSET;
 import static android.net.apf.ApfConstants.IPV6_DNS_QDCOUNT_OFFSET;
 import static android.net.apf.ApfConstants.IPV6_EXT_HEADER_OFFSET;
-import static android.net.apf.ApfConstants.IPV6_FLOW_LABEL_LEN;
 import static android.net.apf.ApfConstants.IPV6_FLOW_LABEL_OFFSET;
 import static android.net.apf.ApfConstants.IPV6_HEADER_LEN;
 import static android.net.apf.ApfConstants.IPV6_HOP_LIMIT_OFFSET;
@@ -1314,6 +1313,9 @@ public class ApfFilter {
             if (length < ICMP6_RA_OPTION_OFFSET) {
                 throw new InvalidRaException("Not an ICMP6 router advertisement: too short");
             }
+            if (length > packet.length) {
+                throw new InvalidRaException("RA length exceeds available packet bytes");
+            }
 
             mPacket = ByteBuffer.wrap(Arrays.copyOf(packet, length));
             mLastSeen = secondsSinceBoot();
@@ -1328,19 +1330,23 @@ public class ApfFilter {
 
             final int ipv6PayloadLength = getUint16(mPacket, IPV6_PAYLOAD_LEN_OFFSET);
             final int totalPacketLength = ETH_HEADER_LEN + IPV6_HEADER_LEN + ipv6PayloadLength;
-            // If packet has trailing bytes, ignore them.
-            mPacket.limit(Math.min(totalPacketLength, mPacket.limit()));
+            if (totalPacketLength < ICMP6_RA_OPTION_OFFSET || totalPacketLength > length) {
+                throw new InvalidRaException("Invalid IPv6 payload length in RA");
+            }
+            // Match the complete IPv6 packet and ignore any link-layer padding.
+            mPacket.limit(totalPacketLength);
 
-            // Ignore destination MAC address.
-            addIgnoreSection(6 /* Size of MAC address */);
+            // Match from the IPv6 Payload Length through the source address first. This lets the
+            // APF program skip filters for other packets without checking their size or age.
+            mPacket.position(IPV6_PAYLOAD_LEN_OFFSET);
+            addMatchUntil(IPV6_DEST_ADDR_OFFSET);
 
-            // Ignore the flow label and low 4 bits of traffic class.
+            // Exclude the destination MAC, flow label, and low 4 bits of traffic class.
+            mPacket.position(ETHER_ADDR_LEN);
             addMatchUntil(IPV6_FLOW_LABEL_OFFSET);
-            addIgnoreSection(IPV6_FLOW_LABEL_LEN);
 
             // Ignore IPv6 destination address.
-            addMatchUntil(IPV6_DEST_ADDR_OFFSET);
-            addIgnoreSection(IPV6_ADDR_LEN);
+            mPacket.position(IPV6_DEST_ADDR_OFFSET + IPV6_ADDR_LEN);
 
             // Ignore checksum.
             addMatchUntil(ICMP6_RA_CHECKSUM_OFFSET);
@@ -1363,7 +1369,7 @@ public class ApfFilter {
                 final int position = mPacket.position();
                 final int optionType = getUint8(mPacket, position);
                 final int optionLength = getUint8(mPacket, position + 1) * 8;
-                if (optionLength <= 0) {
+                if (optionLength == 0 || optionLength > mPacket.remaining()) {
                     throw new InvalidRaException(String.format(
                         "Invalid option length opt=%d len=%d", optionType, optionLength));
                 }
@@ -1371,6 +1377,9 @@ public class ApfFilter {
                 long lifetime;
                 switch (optionType) {
                     case ICMP6_PREFIX_OPTION_TYPE:
+                        if (optionLength != 32) {
+                            throw new InvalidRaException("Invalid prefix information option length");
+                        }
                         mPrefixOptionOffsets.add(position);
 
                         // Parse valid lifetime
@@ -1389,7 +1398,7 @@ public class ApfFilter {
                         addLifetimeSection(ICMP6_PREFIX_OPTION_PREFERRED_LIFETIME_LEN,
                                 lifetime, 0 /* min lifetime */);
 
-                        addMatchSection(4);       // Reserved bytes
+                        addIgnoreSection(4);    // RFC 4861 section 4.6.2 Reserved2
                         addMatchSection(IPV6_ADDR_LEN);  // The prefix itself
                         break;
                     // These three options have the same lifetime offset and size, and
@@ -1440,8 +1449,7 @@ public class ApfFilter {
 
         // Considering only the MATCH sections, does {@code packet} match this RA?
         MatchType matches(Ra newRa) {
-            // Does their size match?
-            if (newRa.mPacket.capacity() != mPacket.capacity()) return MatchType.NO_MATCH;
+            if (newRa.mPacket.limit() != mPacket.limit()) return MatchType.NO_MATCH;
 
             // If the filter has expired, it cannot match the new RA.
             if (getRemainingFilterLft(secondsSinceBoot()) <= 0) return MatchType.NO_MATCH;
@@ -1572,25 +1580,33 @@ public class ApfFilter {
             return Math.min(65535, filterLifetime);
         }
 
+        private void generateMatchSection(ApfV4GeneratorBase<?> gen, PacketSection section,
+                short nextFilterLabel) {
+            gen.addLoadImmediate(R0, section.start);
+            gen.addJumpIfBytesAtR0NotEqual(
+                    Arrays.copyOfRange(mPacket.array(), section.start,
+                            section.start + section.length), nextFilterLabel);
+        }
+
         // Append a filter for this RA to {@code gen}. Jump to DROP_LABEL if it should be dropped.
         // Jump to the next filter if packet doesn't match this RA.
         void generateFilter(ApfV4GeneratorBase<?> gen, int timeSeconds)
                 throws IllegalInstructionException {
             short nextFilterLabel = gen.getUniqueLabel();
-            // Skip if packet is not the right size
+            // The IPv6 header was read before reaching the RA filters. Check its Payload Length
+            // and source address first to skip unrelated packets.
+            generateMatchSection(gen, mPacketSections.get(0), nextFilterLabel);
+            // Require the complete IPv6 packet and allow padding after the matching payload.
             gen.addLoadFromMemory(R0, MemorySlot.PACKET_SIZE);
-            gen.addJumpIfR0NotEquals(mPacket.capacity(), nextFilterLabel);
+            gen.addJumpIfR0LessThan(mPacket.limit(), nextFilterLabel);
             // Skip filter if expired
             gen.addLoadFromMemory(R0, MemorySlot.FILTER_AGE_SECONDS);
             gen.addJumpIfR0GreaterThan(getRemainingFilterLft(timeSeconds), nextFilterLabel);
-            for (PacketSection section : mPacketSections) {
+            for (int i = 1; i < mPacketSections.size(); i++) {
+                PacketSection section = mPacketSections.get(i);
                 // Generate code to match the packet bytes.
                 if (section.type == PacketSection.Type.MATCH) {
-                    gen.addLoadImmediate(R0, section.start);
-                    gen.addJumpIfBytesAtR0NotEqual(
-                            Arrays.copyOfRange(mPacket.array(), section.start,
-                                    section.start + section.length),
-                            nextFilterLabel);
+                    generateMatchSection(gen, section, nextFilterLabel);
                 } else {
                     switch (section.length) {
                         // length asserted to be either 2 or 4 on PacketSection construction

@@ -1898,7 +1898,8 @@ public class ApfTest {
             ByteBuffer buffer = ByteBuffer.wrap(mPacket.toByteArray());
             // IPv6, traffic class = 0, flow label = mFlowLabel
             buffer.putInt(IP_HEADER_OFFSET, 0x60000000 | (0xFFFFF & mFlowLabel));
-            buffer.putShort(IPV6_PAYLOAD_LENGTH_OFFSET, (short) buffer.capacity());
+            buffer.putShort(IPV6_PAYLOAD_LENGTH_OFFSET,
+                    (short) (buffer.capacity() - ETH_HEADER_LEN - IPV6_HEADER_LEN));
 
             buffer.position(ICMP6_RA_REACHABLE_TIME_OFFSET);
             buffer.putInt(mReachableTime);
