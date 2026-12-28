@@ -378,6 +378,12 @@ public class ApfFilter {
 
     private static final String TAG = "ApfFilter";
 
+    private static final byte[] IPV6_ALL_ROUTERS_ADDRESS =
+            {(byte) 0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    private static final byte[] MLD_V2_REPORT_PREFIX = concatArrays(
+            IPV6_MLD_V2_ALL_ROUTERS_MULTICAST_ADDRESS, IPV6_MLD_HOPOPTS,
+            new byte[] {(byte) IPV6_MLD_TYPE_V2_REPORT, 0});
+
     private final int mApfRamSize;
     private final int mMaximumApfProgramSize;
     private final int mInstallableProgramSizeClamp;
@@ -2946,6 +2952,16 @@ public class ApfFilter {
         gen.defineLabel(skipPing6Offload);
     }
 
+    private static final class HopByHopPass {
+        final int start;
+        final int end;
+
+        HopByHopPass(int start, int end) {
+            this.start = start;
+            this.end = end;
+        }
+    }
+
     /**
      * Generate filter code to process IPv6 packets. Execution of this code ends in either the
      * DROP_LABEL or PASS_LABEL, or falls off the end for ICMPv6 packets.
@@ -2956,7 +2972,8 @@ public class ApfFilter {
      * @param labelCheckMdnsQueryPayload the label to jump to for checking the mDNS query payload
      * @param labelCheckMdnsReplyFilter the label to jump to for checking the mDNS reply filter
      */
-    private void generateIPv6Filter(
+    @Nullable
+    private HopByHopPass generateIPv6Filter(
             ApfV4GeneratorBase<?> gen,
             short labelCheckMdnsQueryPayload,
             short labelCheckMdnsReplyFilter) throws IllegalInstructionException {
@@ -3064,13 +3081,18 @@ public class ApfFilter {
         // if keepalive ack
         //   drop
 
+        HopByHopPass hopByHopPass = null;
         gen.addLoad8intoR0(IPV6_NEXT_HEADER_OFFSET);
 
         if (enableMldOffload()) {
             generateMldFilter((ApfV6GeneratorBase<?>) gen);
             gen.addLoad8intoR0(IPV6_NEXT_HEADER_OFFSET);
         } else {
+            final int start = gen.mInstructions.size();
             gen.addCountAndPassIfR0Equals(IPPROTO_HOPOPTS, PASSED_IPV6_HOPOPTS);
+            if (canFilterMldV2Reports()) {
+                hopByHopPass = new HopByHopPass(start, gen.mInstructions.size());
+            }
         }
 
         if (enableMdns6Filter() || enableMdns6Offload()) {
@@ -3193,6 +3215,81 @@ public class ApfFilter {
 
         gen.addCountAndDrop(DROPPED_IPV6_MULTICAST_NA);
         gen.defineLabel(skipUnsolicitedMulticastNALabel);
+        return hopByHopPass;
+    }
+
+    private boolean canFilterMldV2Reports() {
+        // Reuse the station's multicast policy and the existing monitor, which refreshes the
+        // membership list when the interface sends an IGMP or MLD report.
+        if (!mMulticastFilter || mMulticastReportMonitor == null
+                || !mIPv6MulticastAddresses.contains(IPV6_ADDR_ALL_NODES_MULTICAST)) {
+            return false;
+        }
+        for (Inet6Address addr : mIPv6MulticastAddresses) {
+            final byte[] address = addr.getAddress();
+            if (Arrays.equals(address, IPV6_MLD_V2_ALL_ROUTERS_MULTICAST_ADDRESS)
+                    || Arrays.equals(address, IPV6_ALL_ROUTERS_ADDRESS)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void generateMldV2ReportFilter(ApfV4GeneratorBase<?> gen)
+            throws IllegalInstructionException {
+        final short notHopByHop = gen.getUniqueLabel();
+        final short pass = gen.getUniqueLabel();
+        final int reportHeaderSize = IPV6_MLD_HOPOPTS.length + IPV6_MLD_MESSAGE_MIN_SIZE;
+        final int minimumPayloadSize = reportHeaderSize + IPV6_MLD_V2_MULTICAST_ADDRESS_RECORD_SIZE;
+        final int recordCountOffset = IPV6_MLD_TYPE_OFFSET + 6;
+        // MLDv2 reports go to multicast routers. They do not suppress host reports
+        // (RFC 9777, Appendix A.2), and Android's host ICMPv6 handler consumes them.
+        gen.addJumpIfR0NotEquals(IPPROTO_HOPOPTS, notHopByHop)
+                // Reading the next-header byte in the prologue also bounds this length read.
+                .addLoad16intoR0(IPV6_PAYLOAD_LEN_OFFSET)
+                .addJumpIfR0LessThan(minimumPayloadSize, pass)
+                .addAdd(ETH_HEADER_LEN + IPV6_HEADER_LEN)
+                .addLoadFromMemory(R1, MemorySlot.PACKET_SIZE)
+                .addJumpIfR0GreaterThanR1(pass)
+                .addMoveR0IntoR1()
+                .addLoad16intoR0(recordCountOffset)
+                .addJumpIfR0Equals(0, pass)
+                // The declared IPv6 payload must fit the fixed portion of every advertised record.
+                .addMul(IPV6_MLD_V2_MULTICAST_ADDRESS_RECORD_SIZE)
+                .addAdd(ETH_HEADER_LEN + IPV6_HEADER_LEN + reportHeaderSize)
+                .addJumpIfR0GreaterThanR1(pass)
+                // Use an inline comparison so the optional instructions have no data pool entry.
+                .addLoadImmediate(R0, IPV6_DEST_ADDR_OFFSET)
+                .addJumpIfBytesAtR0NotEqual(MLD_V2_REPORT_PREFIX, pass)
+                .addLoad8intoR0(ETH_HEADER_LEN)
+                .addAnd(0xf0)
+                .addJumpIfR0NotEquals(0x60, pass)
+                .addLoad8intoR0(IPV6_HOP_LIMIT_OFFSET)
+                .addJumpIfR0NotEquals(1, pass)
+                .addCountAndDrop(DROPPED_IPV6_MLD_REPORT)
+                .defineLabel(pass)
+                .addCountAndPass(PASSED_IPV6_HOPOPTS)
+                .defineLabel(notHopByHop);
+    }
+
+    private void addMldV2ReportFilterIfFits(ApfV4GeneratorBase<?> gen, HopByHopPass hopByHopPass)
+            throws IllegalInstructionException {
+        // Fit the existing rules before replacing the hop-by-hop pass. The replacement owns
+        // its labels and uses no shared data, so either version can be restored safely.
+        final int end = gen.mInstructions.size();
+        generateMldV2ReportFilter(gen);
+        final List<BaseApfGenerator.Instruction> replacement =
+                new ArrayList<>(gen.mInstructions.subList(end, gen.mInstructions.size()));
+        gen.mInstructions.subList(end, gen.mInstructions.size()).clear();
+        final int start = hopByHopPass.start;
+        final List<BaseApfGenerator.Instruction> original =
+                new ArrayList<>(gen.mInstructions.subList(start, hopByHopPass.end));
+        gen.mInstructions.subList(start, hopByHopPass.end).clear();
+        gen.mInstructions.addAll(start, replacement);
+        if (gen.programLengthOverEstimateWithLocalBranches(0) > mMaximumApfProgramSize) {
+            gen.mInstructions.subList(start, start + replacement.size()).clear();
+            gen.mInstructions.addAll(start, original);
+        }
     }
 
     /**
@@ -4080,7 +4177,8 @@ public class ApfFilter {
      * @param labelCheckMdnsQueryPayload the label to jump to for checking the mDNS query payload
      * @param labelCheckMdnsReplyFilter the label to jump to for checking the mDNS reply filter
      */
-    private void emitPrologue(
+    @Nullable
+    private HopByHopPass emitPrologue(
             @NonNull ApfV4GeneratorBase<?> gen,
             short labelCheckMdnsQueryPayload,
             short labelCheckMdnsReplyFilter) throws IllegalInstructionException {
@@ -4205,7 +4303,7 @@ public class ApfFilter {
 
         // Add IPv6 filters:
         gen.defineLabel(ipv6FilterLabel);
-        generateIPv6Filter(gen, labelCheckMdnsQueryPayload, labelCheckMdnsReplyFilter);
+        return generateIPv6Filter(gen, labelCheckMdnsQueryPayload, labelCheckMdnsReplyFilter);
     }
 
     private void installPacketFilter(byte[] program, String logInfo) {
@@ -4345,10 +4443,12 @@ public class ApfFilter {
             short labelCheckMdnsQueryPayload = gen.getUniqueLabel();
             short labelCheckMdnsReplyFilter = gen.getUniqueLabel();
 
-            emitPrologue(gen, labelCheckMdnsQueryPayload, labelCheckMdnsReplyFilter);
+            final HopByHopPass hopByHopPass =
+                    emitPrologue(gen, labelCheckMdnsQueryPayload, labelCheckMdnsReplyFilter);
 
             final int prologueSize = gen.programLengthOverEstimate();
             int programLengthOverEstimate = prologueSize;
+            boolean allRulesFit = true;
 
             // The default packet handling normally goes after the RA filters, but add it early to
             // include its length when estimating the total.
@@ -4410,6 +4510,7 @@ public class ApfFilter {
                     return;
                 }
                 programLengthOverEstimate += mDnsProgramLengthOverEstimate;
+                allRulesFit = mNumOfMdnsRuleToOffload == mOffloadRules.size();
             } else {
                 mNumOfMdnsRuleToOffload = -1;
             }
@@ -4427,6 +4528,7 @@ public class ApfFilter {
                     mMdnsReplyFilterFailOpen = false;
                     programLengthOverEstimate += fullFilterSize;
                 } else {
+                    allRulesFit = false;
                     mMdnsReplyFilterFailOpen = true;
                     programLengthOverEstimate += estimateMdnsReplyFilterSize(true /* failOpen */);
                     Log.i(TAG, "Program exceeds maximum size, skipping mDNS reply filter");
@@ -4461,6 +4563,7 @@ public class ApfFilter {
                 programLengthOverEstimate += raSize;
                 // Stop if we get too big.
                 if (programLengthOverEstimate > mMaximumApfProgramSize) {
+                    allRulesFit = false;
                     Log.i(TAG, "Past maximum program size, skipping RAs");
                     break;
                 }
@@ -4489,6 +4592,10 @@ public class ApfFilter {
             if (enableMdns4Filter() || enableMdns6Filter()) {
                 generateMdnsReplyFilter((ApfV6GeneratorBase<?>) gen, labelCheckMdnsReplyFilter,
                         mMdnsReplyFilterFailOpen);
+            }
+
+            if (hopByHopPass != null && allRulesFit) {
+                addMldV2ReportFilterIfFits(gen, hopByHopPass);
             }
 
             mNumFilteredRas = rasToFilter.size();

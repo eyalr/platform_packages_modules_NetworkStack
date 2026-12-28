@@ -3445,27 +3445,136 @@ class ApfFilterTest {
         )
     }
 
-    @IgnoreUpTo(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    @Test
-    fun testMldV2ReportDropped() {
-        val apfFilter = getMldApfFilter()
-        val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 3)
+    private fun mldV2ReportPacket(): ByteArray {
         // Using scapy to generate MLDv2 report
         //  ether = Ether(src='00:11:22:33:44:55', dst='33:33:00:00:00:16')
         //  ipv6 = IPv6(src='fe80::fc01:83ff:fea6:3712', dst='ff02::16', hlim=1)
         //  hopOpts = IPv6ExtHdrHopByHop(options=[RouterAlert(otype=5)])
         //  mld = ICMPv6MLReport2(records=[ICMPv6MLDMultAddrRec(dst='ff02::1:1111:1111')])
         //  pkt = ether/ipv6/hopOpts/mld
-        var pkt = """
+        val packet = """
             33330000001600112233445586dd6000000000240001fe80000000000000fc0183fffea63712ff020000
             0000000000000000000000163a000502000001008f00982d0000000104000000ff020000000000000000
             000111111111
         """.replace("\\s+".toRegex(), "").trim()
+        return HexDump.hexStringToByteArray(packet)
+    }
+
+    @IgnoreUpTo(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    @Test
+    fun testMldV2ReportDropped() {
+        val apfFilter = getMldApfFilter()
+        val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 3)
         ApfTestHelpers.verifyProgramRun(
             apfFilter.mApfVersionSupported,
             program,
-            HexDump.hexStringToByteArray(pkt),
+            mldV2ReportPacket(),
             DROPPED_IPV6_MLD_REPORT
+        )
+    }
+
+    @IgnoreUpTo(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    @Test
+    fun testMldV2ReportFilteredWithoutOffload() {
+        val allNodes = listOf(IPV6_ADDR_ALL_NODES_MULTICAST)
+        doReturn(allNodes).`when`(dependencies).getIPv6MulticastAddresses(any())
+        val config = getDefaultConfig()
+        config.apfRamSize = 2048
+        config.multicastFilter = true
+        config.handleIgmpOffload = true
+        val apfFilter = getApfFilter(config)
+        val report = mldV2ReportPacket()
+        val initialProgram = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 2)
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, initialProgram, report, PASSED_IPV6_HOPOPTS
+        )
+
+        val link = LinkProperties().apply {
+            addLinkAddress(LinkAddress(hostLinkLocalIpv6Address, 64))
+        }
+        handler.post { apfFilter.setLinkProperties(link) }
+        val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, program, report, DROPPED_IPV6_MLD_REPORT
+        )
+        val convertedReport = report.copyOf().apply {
+            loIfParams.macAddr.toByteArray().copyInto(this)
+        }
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, program, convertedReport, DROPPED_IPV6_MLD_REPORT
+        )
+
+        val passed = listOf(
+            report.copyOf().apply { this[ETHER_HEADER_LEN] = 0x50 },
+            report.copyOf().glitch(ApfConstants.IPV6_DEST_ADDR_OFFSET + 15),
+            report.copyOf().glitch(ApfConstants.IPV6_HOP_LIMIT_OFFSET),
+            report.copyOf().glitch(ApfConstants.IPV6_EXT_HEADER_OFFSET + 2),
+            report.copyOf().glitch(ApfConstants.IPV6_MLD_TYPE_OFFSET + 1),
+            report.copyOf().glitch(ApfConstants.IPV6_MLD_TYPE_OFFSET + 7),
+            report.copyOf().apply { this[ApfConstants.IPV6_MLD_TYPE_OFFSET + 7] = 2 },
+            report.copyOf().apply { this[ApfConstants.IPV6_MLD_TYPE_OFFSET] = 130.toByte() },
+            report.copyOf().apply { this[ApfConstants.IPV6_MLD_TYPE_OFFSET] = 131.toByte() },
+            report.copyOf().apply { this[ApfConstants.IPV6_PAYLOAD_LEN_OFFSET + 1] = 35 },
+            report.copyOf(report.size - 1),
+            report.copyOf(ApfConstants.IPV6_HOP_LIMIT_OFFSET)
+        )
+        for (packet in passed) {
+            ApfTestHelpers.verifyProgramRun(
+                apfInterpreterVersion, program, packet, PASSED_IPV6_HOPOPTS
+            )
+        }
+
+        for (routerAddress in listOf("ff02::16", "ff02::2")) {
+            val routerGroup = InetAddress.getByName(routerAddress) as Inet6Address
+            handler.post { updateIPv6MulticastAddrs(apfFilter, allNodes + routerGroup) }
+            val subscriberProgram = ApfTestHelpers.consumeInstalledProgram(
+                apfController, installCnt = 1
+            )
+            ApfTestHelpers.verifyProgramRun(
+                apfInterpreterVersion, subscriberProgram, report, PASSED_IPV6_HOPOPTS
+            )
+        }
+        handler.post { updateIPv6MulticastAddrs(apfFilter, emptyList()) }
+        val unknownMembershipProgram = ApfTestHelpers.consumeInstalledProgram(
+            apfController, installCnt = 1
+        )
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, unknownMembershipProgram, report, PASSED_IPV6_HOPOPTS
+        )
+        handler.post { updateIPv6MulticastAddrs(apfFilter, allNodes) }
+        val noSubscriberProgram = ApfTestHelpers.consumeInstalledProgram(
+            apfController, installCnt = 1
+        )
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, noSubscriberProgram, report, DROPPED_IPV6_MLD_REPORT
+        )
+
+        handler.post { apfFilter.setMulticastFilter(false) }
+        val multicastLockProgram = ApfTestHelpers.consumeInstalledProgram(
+            apfController, installCnt = 1
+        )
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, multicastLockProgram, report, PASSED_IPV6_HOPOPTS
+        )
+    }
+
+    @IgnoreUpTo(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    @Test
+    fun testMldV2ReportPassedWithoutMembershipMonitor() {
+        val allNodes = listOf(IPV6_ADDR_ALL_NODES_MULTICAST)
+        doReturn(allNodes).`when`(dependencies).getIPv6MulticastAddresses(any())
+        doReturn(null).`when`(dependencies).createEgressMulticastReportsReaderSocket(anyInt())
+        val config = getDefaultConfig()
+        config.multicastFilter = true
+        config.handleIgmpOffload = true
+        val apfFilter = getApfFilter(config)
+        val link = LinkProperties().apply {
+            addLinkAddress(LinkAddress(hostLinkLocalIpv6Address, 64))
+        }
+        handler.post { apfFilter.setLinkProperties(link) }
+        val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 3)
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, program, mldV2ReportPacket(), PASSED_IPV6_HOPOPTS
         )
     }
 
