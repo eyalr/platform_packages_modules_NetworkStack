@@ -202,6 +202,7 @@ import org.mockito.Spy;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.net.HttpURLConnection;
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -791,6 +792,66 @@ public class NetworkMonitorTest {
         verify(mCleartextDnsNetwork, never()).openConnection(new URL(TEST_SPEED_TEST_URL));
         assertEquals(NETWORK_VALIDATION_RESULT_VALID,
                 nm.getEvaluationState().getEvaluationResult());
+    }
+
+    @Test
+    public void testEvaluatingBandwidthSkipsAbandonedDownload() throws Exception {
+        setStatus(mHttpsConnection, 204);
+        setStatus(mHttpConnection, 204);
+        doReturn(TEST_SPEED_TEST_URL).when(mResources).getString(
+                R.string.config_evaluating_bandwidth_url);
+        doReturn(5 * HANDLER_TIMEOUT_MS).when(mResources)
+                .getInteger(R.integer.config_evaluating_bandwidth_timeout_ms);
+        final CountDownLatch openingFirstConnection = new CountDownLatch(1);
+        final Semaphore releaseFirstConnection = new Semaphore(0);
+        doAnswer(invocation -> {
+            openingFirstConnection.countDown();
+            releaseFirstConnection.acquireUninterruptibly();
+            return null;
+        }).doNothing().when(mSpeedTestConnection).setUseCaches(false);
+        doReturn(new ByteArrayInputStream(new byte[0])).when(mSpeedTestConnection).getInputStream();
+
+        final WrappedNetworkMonitor nm = makeWifiNotMeteredNetworkMonitor();
+        try {
+            notifyNetworkConnected(nm, WIFI_NOT_METERED_CAPABILITIES);
+            assertTrue(openingFirstConnection.await(HANDLER_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+            nm.forceReevaluation(Process.myUid());
+            verifyNetworkTestedValidFromHttps(1);
+        } finally {
+            releaseFirstConnection.release();
+        }
+        verify(mSpeedTestConnection, timeout(HANDLER_TIMEOUT_MS).times(2)).disconnect();
+        verify(mSpeedTestConnection, times(1)).getInputStream();
+    }
+
+    @Test
+    public void testEvaluatingBandwidthRetriesCurrentTimeout() throws Exception {
+        setStatus(mHttpsConnection, 204);
+        setStatus(mHttpConnection, 204);
+        doReturn(TEST_SPEED_TEST_URL).when(mResources).getString(
+                R.string.config_evaluating_bandwidth_url);
+        doReturn(500).when(mResources).getInteger(R.integer.config_evaluating_bandwidth_timeout_ms);
+        doReturn(100).when(mResources)
+                .getInteger(R.integer.config_evaluating_bandwidth_min_retry_timer_ms);
+        final CountDownLatch releaseFirstDownload = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            try {
+                releaseFirstDownload.await();
+            } catch (InterruptedException e) {
+                throw new InterruptedIOException();
+            }
+            return new ByteArrayInputStream(new byte[0]);
+        }).doReturn(new ByteArrayInputStream(new byte[0]))
+                .when(mSpeedTestConnection).getInputStream();
+
+        final WrappedNetworkMonitor nm = makeWifiNotMeteredNetworkMonitor();
+        try {
+            notifyNetworkConnected(nm, WIFI_NOT_METERED_CAPABILITIES);
+            verify(mSpeedTestConnection, timeout(3 * HANDLER_TIMEOUT_MS).times(2)).getInputStream();
+            verifyNetworkTestedValidFromHttps(1);
+        } finally {
+            releaseFirstDownload.countDown();
+        }
     }
 
     @Test

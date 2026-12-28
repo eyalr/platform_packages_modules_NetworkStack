@@ -1,0 +1,327 @@
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URL;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.PriorityQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public final class BandwidthReplay {
+    enum Scenario {
+        STALE_TIMEOUT, ABANDONED_SETUP, CURRENT_TIMEOUT, HEALTHY, IO_FAILURE
+    }
+    record Message(int what, int arg1) {}
+    record Pending(int due, int order, Runnable deliver, Message message) {}
+    record Event(int time, int bytes) {}
+
+    final AtomicInteger mNextEvaluatingBandwidthThreadId = new AtomicInteger(1);
+    final Object mContext = new Object();
+    final String mEvaluatingBandwidthUrl = "http://127.0.0.1/bandwidth";
+    final int mEvaluatingBandwidthTimeoutMs = 1_000;
+    final int mMaxRetryTimerMs = 2_000;
+    boolean mIsBandwidthCheckPassedOrIgnored;
+    static final boolean HANDLED = true;
+    static final boolean NOT_HANDLED = false;
+    final State mValidatedState = new State();
+    final EvaluatingBandwidthState state = new EvaluatingBandwidthState();
+    final ArrayDeque<Thread> workers = new ArrayDeque<>();
+    final PriorityQueue<Pending> queue = new PriorityQueue<>(Comparator
+            .comparingInt(Pending::due).thenComparingInt(Pending::order));
+    final ArrayList<Event> events = new ArrayList<>();
+    final Scenario scenario;
+    final String arm;
+    Thread running;
+    int time;
+    int sequence;
+    int requests;
+    int timeouts;
+    int received;
+    int validatedAt = -1;
+    boolean active;
+    boolean replaced;
+
+    BandwidthReplay(Scenario scenario, String arm) {
+        this.scenario = scenario;
+        this.arm = arm;
+    }
+
+    // A virtual handler and thread scheduler exercise specific worker/handler interleavings.
+    void runNextWorker() {
+        running = workers.removeFirst();
+        running.run();
+        running = null;
+    }
+
+    class Thread {
+        private boolean interrupted;
+        int id;
+
+        public void run() {}
+
+        void start() {
+            id = workersStarted++;
+            workers.add(this);
+        }
+
+        void interrupt() {
+            interrupted = true;
+        }
+
+        boolean isInterrupted() {
+            return interrupted;
+        }
+    }
+    int workersStarted = 1;
+
+    class State {
+        void enter() {}
+        void exit() {}
+        boolean processMessage(Message message) {
+            return NOT_HANDLED;
+        }
+    }
+
+    void queueAt(int when, Runnable task, Message message) {
+        queue.add(new Pending(when, sequence++, task, message));
+    }
+
+    void enterBandwidth() {
+        active = true;
+        state.enter();
+    }
+
+    void leaveBandwidth() {
+        state.exit();
+        active = false;
+    }
+
+    void replaceBandwidthWorker() {
+        check(!replaced, "one handoff");
+        replaced = true;
+        time = 100;
+        leaveBandwidth();
+        // Represent the same follow-up connectivity validation in each arm.
+        recordTraffic(150, 700);
+        queueAt(300, this::enterBandwidth, null);
+    }
+
+    void advanceTo(int deadline) {
+        while (!queue.isEmpty() && queue.peek().due <= deadline) {
+            final Pending pending = queue.remove();
+            time = Math.max(time, pending.due);
+            pending.deliver.run();
+        }
+        time = Math.max(time, deadline);
+    }
+
+    Message obtainMessage(int code) {
+        return obtainMessage(code, 0);
+    }
+
+    Message obtainMessage(int code, int arg) {
+        return new Message(code, arg);
+    }
+
+    void sendMessage(int code) {
+        sendMessage(code, 0);
+    }
+
+    void sendMessage(int code, int arg) {
+        sendMessageDelayed(obtainMessage(code, arg), 0);
+    }
+
+    void sendMessageDelayed(int code, long delay) {
+        sendMessageDelayed(obtainMessage(code), delay);
+    }
+
+    void sendMessageDelayed(Message message, long delay) {
+        if (scenario == Scenario.STALE_TIMEOUT && !replaced
+                && message.what == CMD_BANDWIDTH_CHECK_TIMEOUT && running.id == 1) {
+            // The first worker passed any checks preceding the enqueue. Force reevaluation
+            // to exit its state before the worker actually enqueues its timeout.
+            replaceBandwidthWorker();
+        }
+        queueAt(time + (int) delay, () -> {
+            if (active) state.processMessage(message);
+        }, message);
+    }
+
+    void removeMessages(int code) {
+        queue.removeIf(pending -> pending.message != null && pending.message.what == code);
+    }
+
+    void transitionTo(State next) {
+        check(next == mValidatedState && active, "valid state transition");
+        leaveBandwidth();
+        validatedAt = time;
+    }
+
+    static URL makeURL(String value) throws IOException {
+        return URI.create(value).toURL();
+    }
+
+    HttpURLConnection makeProbeConnection(URL url, boolean followRedirects) {
+        if (scenario == Scenario.ABANDONED_SETUP && running.id == 1) {
+            replaceBandwidthWorker();
+        }
+        return new Transfer(url, running.id);
+    }
+
+    final class Transfer extends HttpURLConnection {
+        final int worker;
+        boolean opened;
+        boolean closed;
+
+        Transfer(URL url, int worker) {
+            super(url);
+            this.worker = worker;
+        }
+
+        @Override
+        public InputStream getInputStream() throws IOException {
+            check(!opened && !closed, "connection used once");
+            opened = true;
+            // An interrupted I/O stack may stop the abandoned request before any HTTP bytes.
+            if (scenario == Scenario.STALE_TIMEOUT && worker == 1) {
+                throw new InterruptedIOException("setup interrupted");
+            }
+            requests++;
+            recordTraffic(time, 128);
+            if (scenario == Scenario.IO_FAILURE) {
+                throw new IOException("ordinary download failure");
+            }
+            return new InputStream() {
+                int chunks;
+                @Override
+                public int read() {
+                    throw new UnsupportedOperationException("expected buffer read");
+                }
+                @Override
+                public int read(byte[] buffer) {
+                    if (scenario == Scenario.CURRENT_TIMEOUT && worker == 1) {
+                        advanceTo(1_000);
+                        check(running.isInterrupted(), "the current timeout must interrupt I/O");
+                        return -1;
+                    }
+                    if (scenario == Scenario.STALE_TIMEOUT && worker == 2) {
+                        advanceTo(chunks == 0 ? 400 : 1_200);
+                        if (running.isInterrupted()) return -1;
+                    } else {
+                        advanceTo(time + 10);
+                    }
+                    if (chunks++ == 2) return -1;
+                    recordTraffic(time, buffer.length);
+                    if (!(scenario == Scenario.ABANDONED_SETUP && worker == 1)) {
+                        received += buffer.length;
+                    }
+                    return buffer.length;
+                }
+            };
+        }
+
+        @Override
+        public void connect() {}
+        @Override
+        public boolean usingProxy() { return false; }
+        @Override
+        public void disconnect() {
+            check(!closed, "connection disconnected once");
+            closed = true;
+        }
+    }
+
+    void validationLog(String message) {
+        if (message.equals("Evaluating bandwidth timeout!")) timeouts++;
+    }
+
+    static int getResIntConfig(Object context, int config, int fallback) {
+        return 150;
+    }
+
+    static final class Process {
+        static int myUid() {
+            return 1010;
+        }
+    }
+
+    static final class R {
+        static final class integer {
+            static final int config_evaluating_bandwidth_min_retry_timer_ms = 1;
+        }
+    }
+
+    static final class NetworkStackStatsLog {
+        static final int CORE_NETWORKING_CRITICAL_COUNTS_EVENT_OCCURRED = 1;
+        static final int CORE_NETWORKING_CRITICAL_COUNTS_EVENT_OCCURRED__EVENT_TYPE__CRITICAL_COUNTS_EVENT_TYPE_NETWORK_MONITOR_ENTER_EVALUATING_BANDWIDTH = 1;
+        static void write_non_chained(int event, int uid, Object tag, int type, int count) {}
+    }
+
+    @interface NonNull {}
+
+    /* NETWORK MONITOR */
+
+    void recordTraffic(int at, int bytes) {
+        events.add(new Event(at, bytes));
+    }
+
+    static void check(boolean condition, String details) {
+        if (!condition) throw new AssertionError(details);
+    }
+
+    void run() {
+        // Identical traffic around the bandwidth operation, outside the code under test.
+        recordTraffic(0, 700);
+        recordTraffic(2_500, 256);
+        enterBandwidth();
+        while (!workers.isEmpty() || !queue.isEmpty()) {
+            if (!workers.isEmpty()) {
+                runNextWorker();
+            } else {
+                advanceTo(queue.peek().due);
+            }
+        }
+        check(mIsBandwidthCheckPassedOrIgnored && validatedAt >= 0, "validation completion");
+        final boolean candidate = arm.equals("candidate");
+        switch (scenario) {
+            case STALE_TIMEOUT -> {
+                check(requests == (candidate ? 1 : 2), "stale timeout download count");
+                check(timeouts == (candidate ? 0 : 1), "stale timeout accepted only by the baseline");
+                check(validatedAt == (candidate ? 1_200 : 1_280), "stale timeout completion");
+                check(received == (candidate ? 2_000 : 3_000), "complete transfer and aborted bytes");
+            }
+            case ABANDONED_SETUP -> {
+                check(requests == (candidate ? 1 : 2), "abandoned setup download count");
+                check(timeouts == 0, "replacement finishes before either timeout");
+                check(received == 2_000 && validatedAt == 330, "replacement transfer completed");
+            }
+            case CURRENT_TIMEOUT -> {
+                check(requests == 2 && timeouts == 1, "current timeout and retry retained");
+                check(received == 2_000 && validatedAt == 1_180, "retry transfer completed");
+            }
+            case HEALTHY -> {
+                check(requests == 1 && timeouts == 0, "healthy download");
+                check(received == 2_000 && validatedAt == 30, "healthy transfer completed");
+            }
+            case IO_FAILURE -> {
+                check(requests == 1 && timeouts == 0, "download failure remains fail-open");
+                check(received == 0 && validatedAt == 0, "failed transfer handled");
+            }
+        }
+        System.err.printf("%s/%s: %d GETs, %d accepted timeouts, validated at %d ms%n",
+                scenario, arm, requests, timeouts, validatedAt);
+        final String name = "wifi_bandwidth_" + scenario.name().toLowerCase();
+        events.sort(Comparator.comparingInt(Event::time));
+        for (Event event : events) {
+            System.out.printf("%s,%s,%d,1,%d,network%n", name, arm, event.time, event.bytes);
+        }
+    }
+
+    public static void main(String[] args) {
+        for (Scenario scenario : Scenario.values()) new BandwidthReplay(scenario, args[0]).run();
+    }
+}

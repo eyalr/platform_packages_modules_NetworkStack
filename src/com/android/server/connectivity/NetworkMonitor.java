@@ -410,6 +410,7 @@ public class NetworkMonitor extends StateMachine {
 
     /**
      * Message to self to know the bandwidth check has timed out.
+     * arg1 = ID of the bandwidth check thread that scheduled the timeout.
      */
     private static final int CMD_BANDWIDTH_CHECK_TIMEOUT = 24;
 
@@ -2257,11 +2258,15 @@ public class NetworkMonitor extends StateMachine {
         public void run() {
             HttpURLConnection urlConnection = null;
             try {
+                if (isInterrupted()) return;
                 final URL url = makeURL(mEvaluatingBandwidthUrl);
                 urlConnection = makeProbeConnection(url, true /* followRedirects */);
+                if (isInterrupted()) return;
                 // In order to exclude the time of DNS lookup, send the delay message of timeout
                 // here.
-                sendMessageDelayed(CMD_BANDWIDTH_CHECK_TIMEOUT, mEvaluatingBandwidthTimeoutMs);
+                sendMessageDelayed(obtainMessage(CMD_BANDWIDTH_CHECK_TIMEOUT, mThreadId),
+                        mEvaluatingBandwidthTimeoutMs);
+                if (isInterrupted()) return;
                 readContentFromDownloadUrl(urlConnection);
             } catch (InterruptedIOException e) {
                 // There is a timing issue that someone triggers the forcing reevaluation when
@@ -2299,7 +2304,6 @@ public class NetworkMonitor extends StateMachine {
     private class EvaluatingBandwidthState extends State {
         private EvaluatingBandwidthThread mEvaluatingBandwidthThread;
         private int mRetryBandwidthDelayMs;
-        private int mCurrentThreadId;
 
         @Override
         public void enter() {
@@ -2319,19 +2323,25 @@ public class NetworkMonitor extends StateMachine {
         public boolean processMessage(Message msg) {
             switch (msg.what) {
                 case CMD_EVALUATE_BANDWIDTH:
-                    mCurrentThreadId = mNextEvaluatingBandwidthThreadId.getAndIncrement();
-                    mEvaluatingBandwidthThread = new EvaluatingBandwidthThread(mCurrentThreadId);
+                    mEvaluatingBandwidthThread = new EvaluatingBandwidthThread(
+                            mNextEvaluatingBandwidthThreadId.getAndIncrement());
                     mEvaluatingBandwidthThread.start();
                     break;
                 case CMD_BANDWIDTH_CHECK_COMPLETE:
                     // Only handle the CMD_BANDWIDTH_CHECK_COMPLETE which is sent by the newest
                     // EvaluatingBandwidthThread.
-                    if (mCurrentThreadId == msg.arg1) {
+                    if (mEvaluatingBandwidthThread != null
+                            && mEvaluatingBandwidthThread.mThreadId == msg.arg1) {
                         mIsBandwidthCheckPassedOrIgnored = true;
                         transitionTo(mValidatedState);
                     }
                     break;
                 case CMD_BANDWIDTH_CHECK_TIMEOUT:
+                    // A worker may post its timeout after exit() removed the old messages.
+                    if (mEvaluatingBandwidthThread == null
+                            || mEvaluatingBandwidthThread.mThreadId != msg.arg1) {
+                        break;
+                    }
                     validationLog("Evaluating bandwidth timeout!");
                     mEvaluatingBandwidthThread.interrupt();
                     scheduleReevaluatingBandwidth();
@@ -2352,7 +2362,10 @@ public class NetworkMonitor extends StateMachine {
 
         @Override
         public void exit() {
-            mEvaluatingBandwidthThread.interrupt();
+            if (mEvaluatingBandwidthThread != null) {
+                mEvaluatingBandwidthThread.interrupt();
+                mEvaluatingBandwidthThread = null;
+            }
             removeMessages(CMD_EVALUATE_BANDWIDTH);
             removeMessages(CMD_BANDWIDTH_CHECK_TIMEOUT);
         }
