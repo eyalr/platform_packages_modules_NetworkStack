@@ -1119,6 +1119,8 @@ public class ApfFilter {
     // A class to hold information about an RA.
     @VisibleForTesting
     public class Ra {
+        private static final int MAX_FILTER_LIFETIME = 65535;
+
         // Note: mPacket's position() cannot be assumed to be reset.
         private final ByteBuffer mPacket;
 
@@ -1135,6 +1137,8 @@ public class ApfFilter {
         private final long mMinRdnssLifetime;
         // The time in seconds in which some of the information contained in this RA expires.
         private final int mExpirationTime;
+        // Expiration excluding a preferred lifetime whose PIO is ignored by the kernel.
+        private final int mFirmwareExpirationTime;
         // When the packet was last captured, in seconds since Unix Epoch
         private final int mLastSeen;
 
@@ -1383,6 +1387,9 @@ public class ApfFilter {
             long minPioValidLifetime = Long.MAX_VALUE;
             long minRioRouteLifetime = Long.MAX_VALUE;
             long minRdnssLifetime = Long.MAX_VALUE;
+            int expirationTime = getExpirationTime(mRouterLifetime, mAcceptRaMinLft);
+            int ignoredPioExpirationTime = Integer.MAX_VALUE;
+            boolean hasUntrackedOptions = false;
 
             while (mPacket.hasRemaining()) {
                 final int position = mPacket.position();
@@ -1409,13 +1416,25 @@ public class ApfFilter {
                         minPioValidLifetime = getMinForPositiveValue(
                                 minPioValidLifetime, lifetime);
                         if (lifetime == 0) mNumZeroLifetimeRas++;
+                        expirationTime = Math.min(expirationTime,
+                                getExpirationTime(lifetime, mAcceptRaMinLft));
 
                         // Parse preferred lifetime
-                        lifetime = getUint32(mPacket, mPacket.position());
-                        // The PIO preferred lifetime is not affected by accept_ra_min_lft and
-                        // therefore does not have a minimum.
+                        final long preferredLifetime = getUint32(mPacket, mPacket.position());
+                        // The kernel ignores the entire PIO when 0 < Valid Lifetime <
+                        // accept_ra_min_lft. Keep comparing Preferred Lifetime for updates.
+                        final boolean pioIgnored = preferredLifetime <= lifetime
+                                && lifetime != 0 && lifetime < mAcceptRaMinLft;
                         addLifetimeSection(ICMP6_PREFIX_OPTION_PREFERRED_LIFETIME_LEN,
-                                lifetime, 0 /* min lifetime */);
+                                preferredLifetime, 0 /* min lifetime */);
+                        final int preferredExpirationTime =
+                                getExpirationTime(preferredLifetime, 0 /* min */);
+                        if (pioIgnored) {
+                            ignoredPioExpirationTime = Math.min(ignoredPioExpirationTime,
+                                    preferredExpirationTime);
+                        } else {
+                            expirationTime = Math.min(expirationTime, preferredExpirationTime);
+                        }
 
                         addIgnoreSection(4);    // RFC 4861 section 4.6.2 Reserved2
                         addMatchSection(IPV6_ADDR_LEN);  // The prefix itself
@@ -1427,6 +1446,8 @@ public class ApfFilter {
                         lifetime = add4ByteLifetimeOption(optionLength, mMinRdnssLifetimeSec, true);
                         minRdnssLifetime = getMinForPositiveValue(minRdnssLifetime, lifetime);
                         if (lifetime == 0) mNumZeroLifetimeRas++;
+                        expirationTime = Math.min(expirationTime,
+                                getExpirationTime(lifetime, mMinRdnssLifetimeSec));
                         break;
                     case ICMP6_ROUTE_INFO_OPTION_TYPE:
                         mRioOptionOffsets.add(position);
@@ -1434,16 +1455,22 @@ public class ApfFilter {
                         minRioRouteLifetime = getMinForPositiveValue(
                                 minRioRouteLifetime, lifetime);
                         if (lifetime == 0) mNumZeroLifetimeRas++;
+                        expirationTime = Math.min(expirationTime,
+                                getExpirationTime(lifetime, mAcceptRaMinLft));
                         break;
                     case ICMP6_SOURCE_LL_ADDRESS_OPTION_TYPE:
                     case ICMP6_MTU_OPTION_TYPE:
-                    case ICMP6_PREF64_OPTION_TYPE:
                     case ICMP6_RA_FLAGS_EXTENSION_OPTION_TYPE:
+                        addMatchSection(optionLength);
+                        break;
+                    case ICMP6_PREF64_OPTION_TYPE:
+                        hasUntrackedOptions = true;
                         addMatchSection(optionLength);
                         break;
                     case ICMP6_CAPTIVE_PORTAL_OPTION_TYPE: // unlikely to ever change.
                     case ICMP6_DNSSL_OPTION_TYPE: // currently unsupported in userspace.
                     default:
+                        hasUntrackedOptions = true;
                         // RFC4861 section 4.2 dictates we ignore unknown options for forwards
                         // compatibility.
                         // However, make sure the option's type and length match.
@@ -1457,7 +1484,13 @@ public class ApfFilter {
             mMinPioValidLifetime = minPioValidLifetime;
             mMinRioRouteLifetime = minRioRouteLifetime;
             mMinRdnssLifetime = minRdnssLifetime;
-            mExpirationTime = getExpirationTime();
+            // Keep the previous deadline if an option's lifetime is untracked or the remaining
+            // minimum is so long that only the interpreter's lifetime cap would apply.
+            final boolean refreshLimitedByCap =
+                    expirationTime / FRACTION_OF_LIFETIME_TO_FILTER >= MAX_FILTER_LIFETIME;
+            mExpirationTime = Math.min(expirationTime, ignoredPioExpirationTime);
+            mFirmwareExpirationTime = hasUntrackedOptions || refreshLimitedByCap
+                    ? mExpirationTime : expirationTime;
         }
 
         public enum MatchType {
@@ -1569,34 +1602,32 @@ public class ApfFilter {
             return MatchType.MATCH_DROP;
         }
 
-        // Get the number of seconds in which some of the information contained in this RA expires.
-        private int getExpirationTime() {
-            // While technically most lifetimes in the RA are u32s, as far as the RA filter is
-            // concerned, INT_MAX is still a *much* longer lifetime than any filter would ever
-            // reasonably be active for.
-            // Clamp expirationTime at INT_MAX.
-            int expirationTime = Integer.MAX_VALUE;
-            for (PacketSection section : mPacketSections) {
-                if (section.type != PacketSection.Type.LIFETIME) {
-                    continue;
-                }
-                // Ignore lifetimes below section.min and always ignore 0 lifetimes.
-                if (section.lifetime < Math.max(section.min, 1)) {
-                    continue;
-                }
-
-                expirationTime = (int) Math.min(expirationTime, section.lifetime);
-            }
-            return expirationTime;
+        // Lifetimes are unsigned. Clamp to INT_MAX and exclude zero and below-minimum lifetimes
+        // from the refresh deadline.
+        private int getExpirationTime(long lifetime, int min) {
+            return lifetime < Math.max(min, 1) ? Integer.MAX_VALUE
+                    : (int) Math.min(Integer.MAX_VALUE, lifetime);
         }
 
         // Filter for a fraction of the expiration time and adjust for the age of the RA.
         int getRemainingFilterLft(int currentTimeSeconds) {
-            int filterLifetime = ((mExpirationTime / FRACTION_OF_LIFETIME_TO_FILTER)
+            return getRemainingFilterLft(currentTimeSeconds, mExpirationTime);
+        }
+
+        private int getRemainingFilterLft(int currentTimeSeconds, int expirationTime) {
+            int filterLifetime = ((expirationTime / FRACTION_OF_LIFETIME_TO_FILTER)
                     - (currentTimeSeconds - mLastSeen));
             filterLifetime = Math.max(0, filterLifetime);
             // Clamp filterLifetime to <= 65535, so it fits in 2 bytes.
-            return Math.min(65535, filterLifetime);
+            return Math.min(MAX_FILTER_LIFETIME, filterLifetime);
+        }
+
+        int getRemainingFirmwareFilterLft(int currentTimeSeconds) {
+            final int original = getRemainingFilterLft(currentTimeSeconds);
+            // Keep the rule admission decision and the age comparison's immediate width.
+            if (original == 0 || mExpirationTime == mFirmwareExpirationTime) return original;
+            final int extended = getRemainingFilterLft(currentTimeSeconds, mFirmwareExpirationTime);
+            return original <= 0xff ? Math.min(extended, 0xff) : extended;
         }
 
         private void generateMatchSection(ApfV4GeneratorBase<?> gen, PacketSection section,
@@ -1620,7 +1651,7 @@ public class ApfFilter {
             gen.addJumpIfR0LessThan(mPacket.limit(), nextFilterLabel);
             // Skip filter if expired
             gen.addLoadFromMemory(R0, MemorySlot.FILTER_AGE_SECONDS);
-            gen.addJumpIfR0GreaterThan(getRemainingFilterLft(timeSeconds), nextFilterLabel);
+            gen.addJumpIfR0GreaterThan(getRemainingFirmwareFilterLft(timeSeconds), nextFilterLabel);
             for (int i = 1; i < mPacketSections.size(); i++) {
                 PacketSection section = mPacketSections.get(i);
                 // Generate code to match the packet bytes.
@@ -4672,7 +4703,7 @@ public class ApfFilter {
                     hasAdditionalRaFilters = true;
                 }
                 ra.generateFilter(gen, timeSeconds);
-                programMinLft = Math.min(programMinLft, ra.getRemainingFilterLft(timeSeconds));
+                programMinLft = Math.min(programMinLft, ra.getRemainingFirmwareFilterLft(timeSeconds));
                 rasToFilter.add(ra);
             }
 

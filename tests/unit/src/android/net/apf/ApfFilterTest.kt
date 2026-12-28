@@ -4710,6 +4710,117 @@ class ApfFilterTest {
     }
 
     @Test
+    fun testIgnoredPioPreferredLifetimeDoesNotLimitRaFilter() {
+        val ra = getPioDeadlineTestRa(validLifetime = 90, preferredLifetime = 60)
+        val program = learnPioDeadlineTestRa(ra, minLifetime = 180)
+        ApfTestHelpers.assertDrop(apfInterpreterVersion, program, ra, 255)
+        ApfTestHelpers.assertPass(apfInterpreterVersion, program, ra, 256)
+
+        val anotherIgnoredPio = getPioDeadlineTestRa(validLifetime = 179, preferredLifetime = 60)
+        ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, program, anotherIgnoredPio, DROPPED_RA)
+        val updates = listOf(
+            getPioDeadlineTestRa(validLifetime = 180, preferredLifetime = 60),
+            getPioDeadlineTestRa(validLifetime = 0, preferredLifetime = 0),
+            getPioDeadlineTestRa(validLifetime = 90, preferredLifetime = 61),
+            getPioDeadlineTestRa(validLifetime = 90, preferredLifetime = 0)
+        )
+        for (raUpdate in updates) {
+            ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, program, raUpdate, PASSED_RA)
+        }
+    }
+
+    @Test
+    fun testRaFilterKeepsDeadlineForAcceptedPio() {
+        val accepted = getPioDeadlineTestRa(validLifetime = 180, preferredLifetime = 6)
+        val program = learnPioDeadlineTestRa(accepted, minLifetime = 180)
+        ApfTestHelpers.assertDrop(apfInterpreterVersion, program, accepted, 1)
+        ApfTestHelpers.assertPass(apfInterpreterVersion, program, accepted, 2)
+
+        // Without a configured minimum the same short PIO still has to refresh its lifetime.
+        val short = getPioDeadlineTestRa(validLifetime = 90, preferredLifetime = 6)
+        val noMinimumProgram = learnPioDeadlineTestRa(short, minLifetime = 0)
+        ApfTestHelpers.assertDrop(apfInterpreterVersion, noMinimumProgram, short, 1)
+        ApfTestHelpers.assertPass(apfInterpreterVersion, noMinimumProgram, short, 2)
+    }
+
+    @Test
+    fun testIgnoredPioDoesNotOverrideOtherOptionDeadlines() {
+        val acceptedPio = "030440c0000007080000007800000000fdac4d9cffbbaf4f0000000000000000"
+        val mixed = getPioDeadlineTestRa(90, 60, acceptedPio)
+        val mixedProgram = learnPioDeadlineTestRa(mixed, minLifetime = 180)
+        ApfTestHelpers.assertDrop(apfInterpreterVersion, mixedProgram, mixed, 20)
+        ApfTestHelpers.assertPass(apfInterpreterVersion, mixedProgram, mixed, 21)
+
+        // Keep the original limit for untracked lifetimes, invalid PIOs, or when the APF
+        // lifetime cap would otherwise replace the original deadline.
+        val pref64 = "260200080064ff9b0000000000000000"
+        val unknownOption = "fd01000000000000"
+        val longPio = "030440c00007a1200007a12000000000fdac4d9cffbbaf4f0000000000000000"
+        for (ra in listOf(
+                getPioDeadlineTestRa(90, 60, pref64),
+                getPioDeadlineTestRa(90, 60, unknownOption),
+                getPioDeadlineTestRa(90, 60, routerLifetime = 0),
+                getPioDeadlineTestRa(90, 60, longPio, routerLifetime = 0),
+                getPioDeadlineTestRa(1, 60))) {
+            val originalDeadlineProgram = learnPioDeadlineTestRa(ra, minLifetime = 180)
+            ApfTestHelpers.assertDrop(apfInterpreterVersion, originalDeadlineProgram, ra, 10)
+            ApfTestHelpers.assertPass(apfInterpreterVersion, originalDeadlineProgram, ra, 11)
+        }
+    }
+
+    @Test
+    fun testIgnoredPioDoesNotMakeAnExpiredRaEligibleForAdmission() {
+        val ineligible = getPioDeadlineTestRa(validLifetime = 90, preferredLifetime = 3)
+        val excludedProgram = learnPioDeadlineTestRa(ineligible, minLifetime = 180)
+        ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, excludedProgram, ineligible, PASSED_RA)
+
+        val ra = getPioDeadlineTestRa(validLifetime = 90, preferredLifetime = 60)
+        val startMillis = 100_000L
+        doReturn(startMillis).`when`(dependencies).elapsedRealtime()
+        val config = getDefaultConfig().apply { acceptRaMinLft = 180 }
+        val apfFilter = getApfFilter(config)
+        ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 2)
+        apfFilter.processRawPacket(ra, ra.size)
+        val initial = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+        ApfTestHelpers.assertDrop(apfInterpreterVersion, initial, ra, 11)
+
+        doReturn(startMillis + 11_000L).`when`(dependencies).elapsedRealtime()
+        handler.post { apfFilter.installNewProgram() }
+        val rebuilt = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+        ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, rebuilt, ra, PASSED_RA)
+    }
+
+    private fun getPioDeadlineTestRa(
+        validLifetime: Int,
+        preferredLifetime: Int,
+        extraOption: String = "",
+        routerLifetime: Int = 1800
+    ): ByteArray {
+        val ra = HexDump.hexStringToByteArray("""
+            333300000001aebcb5dbd73d86dd
+            6000000000003afffe80000000000000148eb886702c4958ff020000000000000000000000000001
+            86000000000007080000000000000000
+            030440c0000000000000000000000000fdda4d9cffbbaf4f0000000000000000
+        """.replace("\\s+".toRegex(), "").trim() + extraOption)
+        val payloadLength = ra.size - ETHER_HEADER_LEN - IPV6_HEADER_LEN
+        ByteBuffer.wrap(ra)
+            .putShort(IPV6_PAYLOAD_LEN_OFFSET, payloadLength.toShort())
+            .putShort(ApfConstants.ICMP6_RA_ROUTER_LIFETIME_OFFSET, routerLifetime.toShort())
+            .putInt(ICMP6_RA_OPTION_OFFSET + 4, validLifetime)
+            .putInt(ICMP6_RA_OPTION_OFFSET + 8, preferredLifetime)
+        return ra
+    }
+
+    private fun learnPioDeadlineTestRa(ra: ByteArray, minLifetime: Int): ByteArray {
+        val config = getDefaultConfig()
+        config.acceptRaMinLft = minLifetime
+        val apfFilter = getApfFilter(config)
+        ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 2)
+        apfFilter.processRawPacket(ra, ra.size)
+        return ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+    }
+
+    @Test
     fun testArpFilterDropPktsNoIPv4() {
         val apfFilter = getApfFilter()
         val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 2)
