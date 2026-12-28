@@ -36,6 +36,7 @@ import static android.net.apf.ApfConstants.ETH_DEST_ADDR_OFFSET;
 import static android.net.apf.ApfConstants.ETH_ETHERTYPE_OFFSET;
 import static android.net.apf.ApfConstants.ETH_HEADER_LEN;
 import static android.net.apf.ApfConstants.ETH_MULTICAST_IGMP_V3_ALL_MULTICAST_ROUTERS_ADDRESS;
+import static android.net.apf.ApfConstants.ETH_MULTICAST_IPV6_ALL_NODES_MAC_ADDRESS;
 import static android.net.apf.ApfConstants.ETH_MULTICAST_MDNS_V4_MAC_ADDRESS;
 import static android.net.apf.ApfConstants.ETH_MULTICAST_MDNS_V6_MAC_ADDRESS;
 import static android.net.apf.ApfConstants.ETH_MULTICAST_MLD_V2_ALL_MULTICAST_ROUTERS_ADDRESS;
@@ -369,6 +370,7 @@ public class ApfFilter {
         public boolean handleGarpFilter;
         public boolean handleIgmpOffload;
         public boolean handleMldOffload;
+        public boolean handleMldV2GeneralQueryOffload;
         public boolean handleIpv4PingOffload;
         public boolean handleIpv6PingOffload;
         public boolean acceptMagicPackets;
@@ -383,6 +385,15 @@ public class ApfFilter {
     private static final byte[] MLD_V2_REPORT_PREFIX = concatArrays(
             IPV6_MLD_V2_ALL_ROUTERS_MULTICAST_ADDRESS, IPV6_MLD_HOPOPTS,
             new byte[] {(byte) IPV6_MLD_TYPE_V2_REPORT, 0});
+    private static final byte[] MLD_V2_GENERAL_QUERY_PREFIX = concatArrays(
+            IPV6_ALL_NODES_ADDRESS, IPV6_MLD_HOPOPTS,
+            new byte[] {(byte) IPV6_MLD_TYPE_QUERY, 0});
+    private static final int MLD_V2_GENERAL_QUERY_LENGTH = 28;
+    private static final int MLD_V2_GENERAL_QUERY_FIXED_CHECKSUM_SUM =
+            0xfe80 + 0xff02 + 1 + MLD_V2_GENERAL_QUERY_LENGTH + IPPROTO_ICMPV6
+                    + (IPV6_MLD_TYPE_QUERY << 8);
+    private static final byte[] IPV6_LINK_LOCAL_PREFIX =
+            {(byte) 0xfe, (byte) 0x80, 0, 0, 0, 0, 0, 0};
 
     private final int mApfRamSize;
     private final int mMaximumApfProgramSize;
@@ -427,6 +438,7 @@ public class ApfFilter {
     private final boolean mHandleGarpFilter;
     private final boolean mHandleIgmpOffload;
     private final boolean mHandleMldOffload;
+    private final boolean mHandleMldV2GeneralQueryOffload;
     private final boolean mHandleIpv4PingOffload;
     private final boolean mHandleIpv6PingOffload;
     private final boolean mAcceptMagicPackets;
@@ -619,6 +631,7 @@ public class ApfFilter {
         mHandleGarpFilter = config.handleGarpFilter;
         mHandleIgmpOffload = config.handleIgmpOffload;
         mHandleMldOffload = config.handleMldOffload;
+        mHandleMldV2GeneralQueryOffload = config.handleMldV2GeneralQueryOffload;
         mHandleIpv4PingOffload = config.handleIpv4PingOffload;
         mHandleIpv6PingOffload = config.handleIpv6PingOffload;
         mAcceptMagicPackets = config.acceptMagicPackets;
@@ -3235,10 +3248,87 @@ public class ApfFilter {
         return true;
     }
 
-    private static void generateMldV2ReportFilter(ApfV4GeneratorBase<?> gen)
+    private boolean canOffloadMldV2GeneralQuery() {
+        final int reportSize = ETH_HEADER_LEN + IPV6_HEADER_LEN + IPV6_MLD_HOPOPTS.length
+                + IPV6_MLD_MESSAGE_MIN_SIZE + mIPv6McastAddrsExcludeAllHost.size()
+                        * IPV6_MLD_V2_MULTICAST_ADDRESS_RECORD_SIZE;
+        if (!mHandleMldV2GeneralQueryOffload || mIPv6LinkLocalAddress == null
+                || !mIPv6TentativeAddresses.isEmpty() || mIPv6McastAddrsExcludeAllHost.isEmpty()
+                || reportSize > mInterfaceMtu) {
+            return false;
+        }
+        // Use the existing MLD offload policy only for groups owned by the interface's addresses.
+        // Application group subscriptions and incomplete membership snapshots stay with the host.
+        final Set<Inet6Address> solicitedGroups = new ArraySet<>();
+        for (Inet6Address address : mIPv6NonTentativeAddresses) {
+            solicitedGroups.add(NetworkStackUtils.ipv6AddressToSolicitedNodeMulticast(address));
+        }
+        return solicitedGroups.equals(mIPv6McastAddrsExcludeAllHost);
+    }
+
+    private void generateMldV2GeneralQueryOffload(ApfV6GeneratorBase<?> gen, short pass)
+            throws IllegalInstructionException {
+        final int payloadLength = IPV6_MLD_HOPOPTS.length + MLD_V2_GENERAL_QUERY_LENGTH;
+        final int queryFlags = IPV6_MLD_TYPE_OFFSET + 24;
+        final short convertedMulticast = gen.getUniqueLabel();
+        final short checkQuery = gen.getUniqueLabel();
+
+        // The report filter verified the input bounds and put the declared frame length in R1.
+        gen.addMoveR1IntoR0()
+                .addJumpIfR0NotEquals(ETH_HEADER_LEN + IPV6_HEADER_LEN + payloadLength, pass)
+                .addLoadImmediate(R0, IPV6_DEST_ADDR_OFFSET)
+                .addJumpIfBytesAtR0NotEqual(MLD_V2_GENERAL_QUERY_PREFIX, pass)
+                .addLoad8intoR0(ETH_HEADER_LEN)
+                .addAnd(0xf0)
+                .addJumpIfR0NotEquals(0x60, pass)
+                .addLoad8intoR0(IPV6_HOP_LIMIT_OFFSET)
+                .addJumpIfR0NotEquals(1, pass)
+                .addLoadImmediate(R0, IPV6_SRC_ADDR_OFFSET)
+                .addJumpIfBytesAtR0NotEqual(IPV6_LINK_LOCAL_PREFIX, pass)
+                .addLoad8intoR0(ETHER_SRC_ADDR_OFFSET)
+                .addJumpIfR0AnyBitsSet(1, pass)
+                .addLoadImmediate(R0, ETH_DEST_ADDR_OFFSET)
+                .addJumpIfBytesAtR0NotEqual(
+                        ETH_MULTICAST_IPV6_ALL_NODES_MAC_ADDRESS, convertedMulticast)
+                .addJump(checkQuery)
+                .defineLabel(convertedMulticast)
+                .addJumpIfBytesAtR0NotEqual(mHardwareAddress, pass)
+                .defineLabel(checkQuery)
+                .addLoadImmediate(R0, IPV6_MLD_MULTICAST_ADDR_OFFSET)
+                .addJumpIfBytesAtR0NotEqual(IPV6_UNSPECIFIED_ADDRESS, pass)
+                .addLoad8intoR0(queryFlags)
+                .addJumpIfR0AnyBitsSet(0xf8, pass)  // Reserved and Suppress Router-Side Processing
+                .addLoad16intoR0(queryFlags + 2)  // Number of sources
+                .addJumpIfR0NotEquals(0, pass);
+
+        // A Hop-by-Hop packet delivered to the host could have put it in MLDv1 compatibility
+        // mode. Keep query handling with the host for the rest of this APF counter epoch.
+        gen.addLoadCounter(R0, PASSED_IPV6_HOPOPTS).addJumpIfR0NotEquals(0, pass);
+
+        // Sum the variable IPv6 source and ICMPv6 words, including the received checksum.
+        // The validated IPv6 pseudo-header and all other query words contribute the fixed sum.
+        gen.addLoadImmediate(R1, MLD_V2_GENERAL_QUERY_FIXED_CHECKSUM_SUM);
+        final int[] variableWords = {
+            IPV6_SRC_ADDR_OFFSET + 8, IPV6_SRC_ADDR_OFFSET + 10,
+            IPV6_SRC_ADDR_OFFSET + 12, IPV6_SRC_ADDR_OFFSET + 14,
+            IPV6_MLD_CHECKSUM_OFFSET, IPV6_MLD_TYPE_OFFSET + 4, queryFlags
+        };
+        for (int offset : variableWords) {
+            gen.addLoad16intoR0(offset).addAddR1ToR0().addMoveR0IntoR1();
+        }
+        // The sum of seven 16-bit words plus the fixed sum fits in 20 bits. One fold suffices
+        // to test for 0xffff because a second fold could only produce a small nonzero value.
+        gen.addAnd(0xffff).addSwap().addRightShift(16).addAddR1ToR0()
+                .addJumpIfR0NotEquals(0xffff, pass);
+        generateMldV2ReportTransmit(gen, createMldPktFromEthSrcToIPv6Vtf(),
+                createMldPktFromIPv6NextHdrToSrc(), true /* inline */);
+    }
+
+    private void generateMldV2ReportFilter(ApfV4GeneratorBase<?> gen, boolean offloadQuery)
             throws IllegalInstructionException {
         final short notHopByHop = gen.getUniqueLabel();
         final short pass = gen.getUniqueLabel();
+        final short checkQuery = offloadQuery ? gen.getUniqueLabel() : pass;
         final int reportHeaderSize = IPV6_MLD_HOPOPTS.length + IPV6_MLD_MESSAGE_MIN_SIZE;
         final int minimumPayloadSize = reportHeaderSize + IPV6_MLD_V2_MULTICAST_ADDRESS_RECORD_SIZE;
         final int recordCountOffset = IPV6_MLD_TYPE_OFFSET + 6;
@@ -3253,7 +3343,8 @@ public class ApfFilter {
                 .addJumpIfR0GreaterThanR1(pass)
                 .addMoveR0IntoR1()
                 .addLoad16intoR0(recordCountOffset)
-                .addJumpIfR0Equals(0, pass)
+                // The report record-count offset holds the reserved word of a query.
+                .addJumpIfR0Equals(0, checkQuery)
                 // The declared IPv6 payload must fit the fixed portion of every advertised record.
                 .addMul(IPV6_MLD_V2_MULTICAST_ADDRESS_RECORD_SIZE)
                 .addAdd(ETH_HEADER_LEN + IPV6_HEADER_LEN + reportHeaderSize)
@@ -3266,18 +3357,21 @@ public class ApfFilter {
                 .addJumpIfR0NotEquals(0x60, pass)
                 .addLoad8intoR0(IPV6_HOP_LIMIT_OFFSET)
                 .addJumpIfR0NotEquals(1, pass)
-                .addCountAndDrop(DROPPED_IPV6_MLD_REPORT)
-                .defineLabel(pass)
-                .addCountAndPass(PASSED_IPV6_HOPOPTS)
-                .defineLabel(notHopByHop);
+                .addCountAndDrop(DROPPED_IPV6_MLD_REPORT);
+        if (offloadQuery) {
+            gen.defineLabel(checkQuery);
+            generateMldV2GeneralQueryOffload((ApfV6GeneratorBase<?>) gen, pass);
+        }
+        gen.defineLabel(pass).addCountAndPass(PASSED_IPV6_HOPOPTS).defineLabel(notHopByHop);
     }
 
-    private void addMldV2ReportFilterIfFits(ApfV4GeneratorBase<?> gen, HopByHopPass hopByHopPass)
+    private boolean replaceHopByHopPassIfFits(ApfV4GeneratorBase<?> gen, HopByHopPass hopByHopPass,
+            boolean offloadQuery)
             throws IllegalInstructionException {
         // Fit the existing rules before replacing the hop-by-hop pass. The replacement owns
         // its labels and uses no shared data, so either version can be restored safely.
         final int end = gen.mInstructions.size();
-        generateMldV2ReportFilter(gen);
+        generateMldV2ReportFilter(gen, offloadQuery);
         final List<BaseApfGenerator.Instruction> replacement =
                 new ArrayList<>(gen.mInstructions.subList(end, gen.mInstructions.size()));
         gen.mInstructions.subList(end, gen.mInstructions.size()).clear();
@@ -3289,7 +3383,19 @@ public class ApfFilter {
         if (gen.programLengthOverEstimateWithLocalBranches(0) > mMaximumApfProgramSize) {
             gen.mInstructions.subList(start, start + replacement.size()).clear();
             gen.mInstructions.addAll(start, original);
+            return false;
         }
+        return true;
+    }
+
+    private void addMldV2ReportFilterIfFits(ApfV4GeneratorBase<?> gen, HopByHopPass hopByHopPass)
+            throws IllegalInstructionException {
+        // Keep report filtering when the optional transmit program cannot fit.
+        if (gen instanceof ApfV6GeneratorBase<?> && canOffloadMldV2GeneralQuery()
+                && replaceHopByHopPassIfFits(gen, hopByHopPass, true /* offloadQuery */)) {
+            return;
+        }
+        replaceHopByHopPassIfFits(gen, hopByHopPass, false /* offloadQuery */);
     }
 
     /**
@@ -3594,50 +3700,21 @@ public class ApfFilter {
     }
 
     /**
-     * Creates MLDv2 Listener Report packet payload (rfc3810#section-5.2).
+     * Writes an MLDv2 Listener Report message (RFC 9777, section 5.2).
      */
-    private byte[] createMldV2ReportPayload() {
-        final int mcastAddrsNum = mIPv6McastAddrsExcludeAllHost.size();
-        final byte[] mldHeader = new byte[] {
-            // MLD type
-            (byte) IPV6_MLD_TYPE_V2_REPORT,
-            // code
-            0,
-            // hop-by-hop option is { 0x3a, 0x00, 0x05, 0x02, 0x00, 0x00, 0x01, 0x00 }
-            // so we precalculate MLD checksum as follows:
-            // 0xffff - (0x3a00 + 0x0502 + 0x0000 + 0x0100) = 0xbffd
-            (byte) 0xbf, (byte) 0xfd,
-            // reserved
-            0, 0,
-            // num of multicast address records
-            (byte) ((mcastAddrsNum >> 8) & 0xff), (byte) (mcastAddrsNum & 0xff)
-        };
-
-        final byte[] mcastRecordHeader = new byte[] {
-            // record type
-            (byte) MLD2_MODE_IS_EXCLUDE,
-            // aux data len,
-            0,
-            // num src
-            0, 0
-        };
-
-        final byte[] payload =
-                new byte[
-                    mldHeader.length + mcastAddrsNum * IPV6_MLD_V2_MULTICAST_ADDRESS_RECORD_SIZE
-                ];
-        int offset = 0;
-
-        System.arraycopy(mldHeader, 0, payload, offset, mldHeader.length);
-        offset += mldHeader.length;
+    private void putMldV2ReportPayload(ByteBuffer packet) {
+        packet.put((byte) IPV6_MLD_TYPE_V2_REPORT)
+                .put((byte) 0)  // Code
+                // Cancel the Hop-by-Hop header's contribution to the offload checksum.
+                .putShort((short) 0xbffd)
+                .putShort((short) 0)  // Reserved
+                .putShort((short) mIPv6McastAddrsExcludeAllHost.size());
         for (Inet6Address mcastAddr: mIPv6McastAddrsExcludeAllHost) {
-            System.arraycopy(mcastRecordHeader, 0, payload, offset, mcastRecordHeader.length);
-            offset += mcastRecordHeader.length;
-            System.arraycopy(mcastAddr.getAddress(), 0, payload, offset, IPV6_ADDR_LEN);
-            offset += IPV6_ADDR_LEN;
+            packet.put((byte) MLD2_MODE_IS_EXCLUDE)
+                    .put((byte) 0)  // Auxiliary data length
+                    .putShort((short) 0)  // Number of sources
+                    .put(mcastAddr.getAddress());
         }
-
-        return payload;
     }
 
     /**
@@ -3727,7 +3804,7 @@ public class ApfFilter {
      * Generate transmit code to send MLDv2 report in response to general query packets.
      */
     private void generateMldV2ReportTransmit(ApfV6GeneratorBase<?> gen,
-            byte[] mldPktFromEthSrcToIpv6Vtf, byte[] mldPktFromIpv6NextHdrToSrc)
+            byte[] mldPktFromEthSrcToIpv6Vtf, byte[] mldPktFromIpv6NextHdrToSrc, boolean inline)
             throws IllegalInstructionException {
         final int mcastAddrsNum = mIPv6McastAddrsExcludeAllHost.size();
         final int ipv6PayloadLength = IPV6_MLD_HOPOPTS.length
@@ -3739,43 +3816,62 @@ public class ApfFilter {
             return;
         }
 
-        final int mldV1Ipv6PayloadLength = IPV6_MLD_HOPOPTS.length + IPV6_MLD_V1_MESSAGE_SIZE;
-        final byte[] encodedMldV1Ipv6PayloadLength = {
-            (byte) ((mldV1Ipv6PayloadLength >> 8) & 0xff), (byte) (mldV1Ipv6PayloadLength & 0xff),
-        };
-        // We place template packet chunks in the data region first to reduce the number of
-        // instructions needed for creating multiple MLDv1 reports.
-        // The following packet chunks can be used for creating both MLDv1 and MLDv2 reports:
-        //   - from Ethernet source to IPv6 VTF: 12 bytes
-        //   - from IPv6 next header to source address: 18 bytes
-        final byte[] mldV2ReportPayload = createMldV2ReportPayload();
-        final byte[] template = CollectionUtils.concatArrays(
-            ETH_MULTICAST_MLD_V2_ALL_MULTICAST_ROUTERS_ADDRESS,
-            mldPktFromEthSrcToIpv6Vtf,
-            encodedMldV1Ipv6PayloadLength,
-            mldPktFromIpv6NextHdrToSrc,
-            IPV6_MLD_V2_ALL_ROUTERS_MULTICAST_ADDRESS,
-            IPV6_MLD_HOPOPTS,
-            mldV2ReportPayload
-        );
-        gen.maybeUpdateDataRegion(template);
-
-        final byte[] mldV2PktFromEthDstToIpv6Vtf = CollectionUtils.concatArrays(
-                ETH_MULTICAST_MLD_V2_ALL_MULTICAST_ROUTERS_ADDRESS,
-                mldPktFromEthSrcToIpv6Vtf
-        );
-        final byte[] mldV2PktFromIpv6NextHdrToEnd = CollectionUtils.concatArrays(
-                mldPktFromIpv6NextHdrToSrc,
-                IPV6_MLD_V2_ALL_ROUTERS_MULTICAST_ADDRESS,
-                IPV6_MLD_HOPOPTS,
-                mldV2ReportPayload
-        );
-
-        gen.addAllocate(packetSize)
-            .addDataCopy(mldV2PktFromEthDstToIpv6Vtf)
-            .addWriteU16(ipv6PayloadLength)
-            .addDataCopy(mldV2PktFromIpv6NextHdrToEnd)
-            .addTransmitL4(
+        if (inline) {
+            // The low-memory rule can be rejected after code generation. Keep its packet bytes
+            // in the instruction block so removing it does not change the shared data region.
+            final ByteBuffer packet = ByteBuffer.allocate(packetSize);
+            packet.put(ETH_MULTICAST_MLD_V2_ALL_MULTICAST_ROUTERS_ADDRESS)
+                    .put(mldPktFromEthSrcToIpv6Vtf)
+                    .putShort((short) ipv6PayloadLength)
+                    .put(mldPktFromIpv6NextHdrToSrc)
+                    .put(IPV6_MLD_V2_ALL_ROUTERS_MULTICAST_ADDRESS)
+                    .put(IPV6_MLD_HOPOPTS);
+            putMldV2ReportPayload(packet);
+            packet.flip();
+            gen.addAllocate(packetSize);
+            while (packet.remaining() >= Integer.BYTES) {
+                gen.addWrite32(packet.getInt());
+            }
+            if (packet.remaining() >= Short.BYTES) {
+                gen.addWriteU16(Short.toUnsignedInt(packet.getShort()));
+            }
+            if (packet.hasRemaining()) {
+                gen.addWriteU8(Byte.toUnsignedInt(packet.get()));
+            }
+        } else {
+            final int mldV1Ipv6PayloadLength = IPV6_MLD_HOPOPTS.length + IPV6_MLD_V1_MESSAGE_SIZE;
+            final byte[] encodedMldV1Ipv6PayloadLength = {
+                (byte) (mldV1Ipv6PayloadLength >> 8), (byte) mldV1Ipv6PayloadLength,
+            };
+            final ByteBuffer report =
+                    ByteBuffer.allocate(ipv6PayloadLength - IPV6_MLD_HOPOPTS.length);
+            putMldV2ReportPayload(report);
+            final byte[] mldV2ReportPayload = report.array();
+            // Preload the shared Ethernet/IPv6 template chunks used by multiple MLDv1 reports.
+            final byte[] template = concatArrays(
+                    ETH_MULTICAST_MLD_V2_ALL_MULTICAST_ROUTERS_ADDRESS,
+                    mldPktFromEthSrcToIpv6Vtf,
+                    encodedMldV1Ipv6PayloadLength,
+                    mldPktFromIpv6NextHdrToSrc,
+                    IPV6_MLD_V2_ALL_ROUTERS_MULTICAST_ADDRESS,
+                    IPV6_MLD_HOPOPTS,
+                    mldV2ReportPayload
+            );
+            final byte[] mldV2PktFromEthDstToIpv6Vtf = concatArrays(
+                    ETH_MULTICAST_MLD_V2_ALL_MULTICAST_ROUTERS_ADDRESS, mldPktFromEthSrcToIpv6Vtf);
+            final byte[] mldV2PktFromIpv6NextHdrToEnd = concatArrays(
+                    mldPktFromIpv6NextHdrToSrc,
+                    IPV6_MLD_V2_ALL_ROUTERS_MULTICAST_ADDRESS,
+                    IPV6_MLD_HOPOPTS,
+                    mldV2ReportPayload
+            );
+            gen.maybeUpdateDataRegion(template);
+            gen.addAllocate(packetSize)
+                    .addDataCopy(mldV2PktFromEthDstToIpv6Vtf)
+                    .addWriteU16(ipv6PayloadLength)
+                    .addDataCopy(mldV2PktFromIpv6NextHdrToEnd);
+        }
+        gen.addTransmitL4(
                 // ip_ofs
                 ETHER_HEADER_LEN,
                 // csum_ofs
@@ -3864,7 +3960,8 @@ public class ApfFilter {
         // Its packet structure is then reused as a template when creating the IGMPv1 report.
         final byte[] mldPktFromEthSrcToIPv6Vtf = createMldPktFromEthSrcToIPv6Vtf();
         final byte[] mldPktFromIPv6NextHdrToSrc = createMldPktFromIPv6NextHdrToSrc();
-        generateMldV2ReportTransmit(gen, mldPktFromEthSrcToIPv6Vtf, mldPktFromIPv6NextHdrToSrc);
+        generateMldV2ReportTransmit(gen, mldPktFromEthSrcToIPv6Vtf, mldPktFromIPv6NextHdrToSrc,
+                false /* inline */);
 
         gen.defineLabel(checkMldv1);
         // ===== MLDv1 general query =====

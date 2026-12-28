@@ -3063,6 +3063,8 @@ public class IpClient extends StateMachine {
         // If APF RAM size is less than 3000 bytes, then there might not be enough RAM for
         // enabling MLD offload.
         apfConfig.handleMldOffload = mApfHandleMldOffload && apfConfig.apfRamSize >= 3000;
+        apfConfig.handleMldV2GeneralQueryOffload =
+                mApfHandleMldOffload && !apfConfig.handleMldOffload;
         apfConfig.handleIpv4PingOffload = mApfHandleIpv4PingOffload;
         // If APF RAM size is less than 3000 bytes, then there might not be enough RAM for
         // enabling Ping6 offload.

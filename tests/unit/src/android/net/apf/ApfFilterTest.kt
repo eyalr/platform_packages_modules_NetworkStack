@@ -3738,6 +3738,96 @@ class ApfFilterTest {
 
     @IgnoreUpTo(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @Test
+    fun testMldV2GeneralQueryOffloadWithLowMemory() {
+        val linkLocalAddress = hostLinkLocalIpv6Address as Inet6Address
+        val solicitedNode = NetworkStackUtils.ipv6AddressToSolicitedNodeMulticast(linkLocalAddress)!!
+        val groups = listOf(IPV6_ADDR_ALL_NODES_MULTICAST, solicitedNode)
+        doReturn(groups).`when`(dependencies).getIPv6MulticastAddresses(any())
+        val config = getDefaultConfig()
+        config.apfRamSize = 2048
+        config.multicastFilter = true
+        config.handleIgmpOffload = true
+        config.handleMldV2GeneralQueryOffload = true
+        val apfFilter = getApfFilter(config)
+        val query = HexDump.hexStringToByteArray(
+            "33330000000100112233445586dd6000000000240001fe80000000000000fc0183fffea63712ff020000" +
+            "0000000000000000000000013a000502000001008200a3592710000000000000000000000000000000" +
+            "00000000000000"
+        )
+        val initial = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 2)
+        ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, initial, query, PASSED_IPV6_HOPOPTS)
+
+        val link = LinkProperties().apply { addLinkAddress(LinkAddress(linkLocalAddress, 64)) }
+        handler.post { apfFilter.setLinkProperties(link) }
+        val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+        val convertedQuery = query.copyOf().apply { loIfParams.macAddr.toByteArray().copyInto(this) }
+        for (packet in listOf(query, convertedQuery)) {
+            ApfTestHelpers.verifyProgramRun(
+                apfInterpreterVersion, program, packet, DROPPED_IPV6_MLD_V2_GENERAL_QUERY_REPLIED
+            )
+        }
+        val expectedReport = HexDump.hexStringToByteArray(
+            "33330000001602030405060786dd6000000000240001fe800000000000000000000000000003ff020000" +
+            "0000000000000000000000163a000502000001008f0073030000000102000000ff020000000000000000" +
+            "0001ff000003"
+        )
+        for (packet in ApfTestHelpers.consumeTransmittedPackets(2)) {
+            assertContentEquals(expectedReport, packet)
+        }
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, program, mldV2ReportPacket(), DROPPED_IPV6_MLD_REPORT
+        )
+
+        val v1Query = HexDump.hexStringToByteArray(
+            "33330000000100112233445586dd6000000000200001fe80000000000000fc0183fffea63712ff020000" +
+            "0000000000000000000000013a000502000001008200a35d2710000000000000000000000000000000" +
+            "000000"
+        )
+        val groupSpecificQuery = HexDump.hexStringToByteArray(
+            "33330000000100112233445586dd6000000000240001fe80000000000000fc0183fffea63712ff020000" +
+            "0000000000000001111111113a000502000001008200601127100000ff02000000000000000000011111" +
+            "111100000000"
+        )
+        val passed = listOf(
+            groupSpecificQuery,
+            query.copyOf().glitch(ApfConstants.IPV6_MLD_CHECKSUM_OFFSET),
+            query.copyOf().glitch(ApfConstants.IPV6_HOP_LIMIT_OFFSET),
+            query.copyOf().glitch(ApfConstants.IPV6_EXT_HEADER_OFFSET + 2),
+            query.copyOf().glitch(5),
+            query.copyOf(query.size - 1)
+        )
+        for (packet in passed) {
+            ApfTestHelpers.verifyProgramRun(
+                apfInterpreterVersion, program, packet, PASSED_IPV6_HOPOPTS
+            )
+        }
+        ApfTestHelpers.consumeTransmittedPackets(0)
+
+        val counters = mutableMapOf<ApfCounterTracker.Counter, Long>()
+        val counterData = ByteArray(counterTotalSize)
+        for (packet in listOf(v1Query, query)) {
+            ApfTestHelpers.verifyProgramRun(
+                apfInterpreterVersion, program, packet, PASSED_IPV6_HOPOPTS, counters, counterData
+            )
+        }
+        ApfTestHelpers.consumeTransmittedPackets(0)
+
+        val applicationGroup = InetAddress.getByName("ff02::fb") as Inet6Address
+        handler.post { updateIPv6MulticastAddrs(apfFilter, groups + applicationGroup) }
+        val applicationProgram = ApfTestHelpers.consumeInstalledProgram(
+            apfController, installCnt = 1
+        )
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, applicationProgram, query, PASSED_IPV6_HOPOPTS
+        )
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, applicationProgram, mldV2ReportPacket(), DROPPED_IPV6_MLD_REPORT
+        )
+        ApfTestHelpers.consumeTransmittedPackets(0)
+    }
+
+    @IgnoreUpTo(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    @Test
     fun testMldV2GeneralQueryReplied() {
         val apfFilter = getMldApfFilter()
         val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 3)
