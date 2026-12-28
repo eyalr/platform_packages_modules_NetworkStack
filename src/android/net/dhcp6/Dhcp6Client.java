@@ -446,6 +446,10 @@ public class Dhcp6Client extends StateMachine {
         if (rebindTimeout > 0) {
             mRebindAlarm.schedule(now + rebindTimeout * (long) SECONDS);
             Log.d(TAG, "Scheduling IA_PD rebind in " + rebindTimeout + "s");
+        } else if (renewTimeout <= 0) {
+            // The replacement lease skips automatic Renew and Rebind. A pending T2
+            // from the previous lease cannot start an exchange in BoundState.
+            mRebindAlarm.cancel();
         }
         mExpiryAlarm.schedule(now + expirationTimeout * (long) SECONDS);
         Log.d(TAG, "Scheduling IA_PD expiry in " + expirationTimeout + "s");

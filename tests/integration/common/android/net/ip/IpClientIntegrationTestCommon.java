@@ -5680,6 +5680,36 @@ public abstract class IpClientIntegrationTestCommon {
         assertTrue(packet instanceof Dhcp6RebindPacket);
     }
 
+    @Test
+    @SignatureRequiredTest(reason = "Need to mock the DHCP6 renew/rebind alarms")
+    public void testDhcp6Pd_renewClearsPreviousRebindWhenReplacementSkipsRenewAndRebind()
+            throws Exception {
+        prepareDhcp6PdRenewTest();
+
+        final InOrder alarms = inOrder(mAlarm);
+        final Handler handler = mDependencies.mDhcp6Client.getHandler();
+        final OnAlarmListener renew = expectAlarmSet(alarms, "RENEW", 3600, handler);
+        final OnAlarmListener previousRebind = expectAlarmSet(alarms, "REBIND", 4500, handler);
+        handler.post(renew::onAlarm);
+        final Dhcp6Packet firstRenew = getNextDhcp6Packet();
+        assertTrue(firstRenew instanceof Dhcp6RenewPacket);
+
+        final IpPrefix prefix = new IpPrefix("2001:db8:1::/64");
+        final IaPrefixOption ipo = buildIaPrefixOption(prefix, 7200 /* preferred */,
+                7200 /* valid */);
+        final PrefixDelegation pd = new PrefixDelegation(firstRenew.getIaid(), 7200 /* t1 */,
+                7200 /* t2 */, Collections.singletonList(ipo));
+        mPacketReader.sendResponse(buildDhcp6Reply(firstRenew, pd.build().array(), mClientMac,
+                (Inet6Address) mClientIpAddress, false /* rapidCommit */));
+        expectAlarmCancelled(alarms, previousRebind);
+        expectAlarmSet(alarms, "EXPIRY", 7200, handler);
+
+        // Simulate a callback already posted to the handler when the old timer was cancelled.
+        handler.post(previousRebind::onAlarm);
+        HandlerUtils.waitForIdle(handler, TEST_TIMEOUT_MS);
+        assertNull(getNextDhcp6Packet(TEST_TIMEOUT_MS));
+    }
+
     @SignatureRequiredTest(reason = "Need to mock the DHCP6 renew/rebind alarms")
     @Test
     public void testDhcp6Pd_prefixMismatchOnRenew_newPrefix() throws Exception {

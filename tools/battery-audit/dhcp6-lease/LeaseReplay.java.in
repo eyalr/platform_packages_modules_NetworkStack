@@ -1,0 +1,604 @@
+package replay;
+
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.PriorityQueue;
+
+class LeaseReplay {
+    static final int SOLICIT = 1;
+    static final int REQUEST = 3;
+    static final int RENEW = 5;
+    static final int REBIND = 6;
+    static final int REPLY = 7;
+    static String arm;
+    static String scenario;
+    static long now;
+    static long sequence;
+    static PriorityQueue<Task> queue;
+    static boolean candidate;
+
+    static class Task {
+        final long deadline;
+        final long order = sequence++;
+        final Runnable command;
+        boolean cancelled;
+
+        Task(long deadline, Runnable command) {
+            this.deadline = deadline;
+            this.command = command;
+        }
+    }
+
+    static Task schedule(long time, Runnable command) {
+        Task task = new Task(time, command);
+        queue.add(task);
+        return task;
+    }
+
+    static void advance(long time) {
+        while (!queue.isEmpty() && queue.peek().deadline <= time) {
+            Task task = queue.remove();
+            if (task.cancelled) continue;
+            now = task.deadline;
+            task.command.run();
+        }
+        now = time;
+    }
+
+    static void event(String kind, int bytes) {
+        System.out.printf("%s,%s,%d,%d,%d,%s%n", scenario, arm, now,
+                kind.equals("alarm") ? 0 : 1, bytes, kind);
+    }
+
+    static void check(boolean condition, String message) {
+        if (!condition) throw new AssertionError(scenario + " " + arm + ": " + message);
+    }
+
+    static void appTraffic() {
+        schedule(20_900, () -> event("network", 200));
+        schedule(21_100, () -> event("network", 200));
+        schedule(50_900, () -> event("network", 300));
+        schedule(55_900, () -> event("network", 300));
+        schedule(56_100, () -> event("network", 300));
+        schedule(120_000, () -> event("network", 150));
+    }
+
+    static class Fixture {
+        final StateMachine controller = new StateMachine("controller", (Handler) null);
+        final Dhcp6PacketDispatcher socket = new Dhcp6PacketDispatcher();
+        final Context context = new Context();
+        final Dhcp6Client client = Dhcp6Client.makeDhcp6Client(context, controller,
+                new InterfaceParams(), socket, new Dhcp6Client.Dependencies());
+
+        Fixture(String name) {
+            scenario = "wifi_dhcp6_" + name;
+            client.sendMessage(Dhcp6Client.CMD_START_DHCP6);
+            advance(1000);
+            expectPackets(SOLICIT);
+        }
+
+        void reply(int t1, int t2, int preferred, int valid, boolean correctId) {
+            SentPacket request = socket.sent.get(socket.sent.size() - 1);
+            replyTo(request, t1, t2, preferred, valid, correctId);
+        }
+
+        void replyTo(SentPacket request, int t1, int t2, int preferred, int valid,
+                boolean correctId) {
+            Dhcp6Packet.PrefixDelegation lease = new Dhcp6Packet.PrefixDelegation(0, t1, t2,
+                    List.of(new IaPrefixOption((short) 25, preferred, valid, (byte) 64,
+                            new byte[]{0x20, 1, 0x0d, (byte) 0xb8, 0, 1, 0, 0,
+                                    0, 0, 0, 0, 0, 0, 0, 0})));
+            Dhcp6ReplyPacket reply = new Dhcp6ReplyPacket();
+            reply.transId = request.id() ^ (correctId ? 0 : 1);
+            reply.mRapidCommit = request.type() == SOLICIT;
+            reply.lease = lease;
+            event("network", 48 + Dhcp6Packet.encodedLength(REPLY, reply.mRapidCommit));
+            socket.handler.accept(reply, null);
+            advance(now);
+        }
+
+        void expectPackets(Integer... packets) {
+            check(socket.sent.stream().map(SentPacket::type).toList().equals(List.of(packets)),
+                    "expected packet types " + List.of(packets) + ", observed " + socket.sent);
+        }
+
+        void expectResults(Integer... results) {
+            check(controller.results.equals(List.of(results)), "incorrect lease notifications");
+        }
+
+        void expectValidLifetimes(Integer... lifetimes) {
+            check(controller.validLifetimes.equals(List.of(lifetimes)),
+                    "incorrect lifetime in successful lease notifications");
+        }
+    }
+
+    static void reset() {
+        now = 0;
+        sequence = 0;
+        queue = new PriorityQueue<>(Comparator.comparingLong((Task t) -> t.deadline)
+                .thenComparingLong(t -> t.order));
+    }
+
+    static void replacedLease() {
+        reset();
+        Fixture f = new Fixture("replaced_active_renewal");
+        appTraffic();
+        // First lease received at 1s, first T1 at 21s, old T2 at 56s.
+        f.reply(20, 55, 80, 100, true);
+        advance(21_000);
+        f.expectPackets(SOLICIT, RENEW);
+        // The new lease's T1 is at 51s, while T2 coincides with expiry at 201s.
+        f.reply(30, 180, 180, 180, true);
+        advance(56_000);
+        f.expectPackets(SOLICIT, RENEW, RENEW, REBIND);
+        advance(56_100);
+        f.replyTo(f.socket.sent.get(1), 120, 140, 160, 180, true);
+        f.expectResults(1, 1);
+        advance(56_200);
+        // The same server grants the same prefix and lifetime on the active transaction.
+        f.reply(120, 140, 160, 180, true);
+        advance(121_000);
+        f.expectResults(1, 1, 1);
+        f.expectValidLifetimes(100, 180, 180);
+    }
+
+    static void replacedLeaseWhileBound() {
+        reset();
+        Fixture f = new Fixture("replaced_while_bound");
+        f.reply(20, 55, 80, 100, true);
+        advance(21_000);
+        f.reply(180, 180, 180, 180, true);
+        advance(120_000);
+        f.expectPackets(SOLICIT, RENEW);
+        f.expectResults(1, 1);
+        check((f.context.alarm("REBIND").deliveryCount == 0) == candidate,
+                "previous T2 should be cancelled when no replacement T2 is scheduled");
+    }
+
+    static void currentLeaseTimers() {
+        reset();
+        Fixture f = new Fixture("current_lease_control");
+        f.reply(20, 23, 45, 60, true);
+        advance(21_000);
+        f.reply(30, 40, 50, 80, false);
+        advance(24_000);
+        f.expectPackets(SOLICIT, RENEW, REBIND);
+        f.reply(10, 12, 15, 20, true);
+        advance(36_000);
+        f.expectPackets(SOLICIT, RENEW, REBIND, RENEW, REBIND);
+        advance(45_000);
+        f.expectPackets(SOLICIT, RENEW, REBIND, RENEW, REBIND, SOLICIT);
+        f.expectResults(1, 1, 2);
+    }
+
+    static void stoppedAndRestarted() {
+        reset();
+        Fixture f = new Fixture("stop_restart_control");
+        f.reply(20, 55, 80, 100, true);
+        f.client.sendMessage(Dhcp6Client.CMD_STOP_DHCP6);
+        advance(1000);
+        // Simulate a listener callback already queued when stopping cancelled the timer.
+        f.context.alarm("REBIND").onAlarm();
+        advance(56_000);
+        f.expectPackets(SOLICIT);
+        f.client.sendMessage(Dhcp6Client.CMD_START_DHCP6);
+        advance(57_000);
+        f.expectPackets(SOLICIT, SOLICIT);
+        f.reply(10, 12, 15, 20, true);
+        advance(69_000);
+        f.expectPackets(SOLICIT, SOLICIT, RENEW, REBIND);
+        f.expectResults(1, 1);
+    }
+
+    static void configuredDefaultsAndForcedRebind() {
+        reset();
+        Fixture f = new Fixture("default_timers_and_forced_rebind_control");
+        f.reply(0, 0, 40, 60, true);
+        advance(10_000);
+        f.client.sendMessage(Dhcp6Client.CMD_REBIND_DHCP6);
+        advance(10_000);
+        f.expectPackets(SOLICIT, REBIND);
+        f.reply(0, 0, 20, 30, true);
+        advance(26_000);
+        f.expectPackets(SOLICIT, REBIND, RENEW, REBIND);
+        f.expectResults(1, 1);
+        f.expectValidLifetimes(60, 30);
+    }
+
+    static void serverRepliesOnlyToRebind() {
+        reset();
+        Fixture f = new Fixture("rebind_only_server_control");
+        f.reply(20, 55, 80, 100, true);
+        advance(21_000);
+        f.reply(30, 180, 180, 180, true);
+        advance(56_000);
+        if (f.socket.sent.get(f.socket.sent.size() - 1).type() == REBIND) {
+            f.reply(250, 280, 290, 300, true);
+        }
+        advance(202_000);
+        f.expectPackets(SOLICIT, RENEW, RENEW, REBIND);
+        f.expectResults(1, 1, 1);
+        f.expectValidLifetimes(100, 180, 300);
+    }
+
+    public static void main(String[] args) {
+        arm = args[0];
+        candidate = arm.equals("candidate");
+        replacedLease();
+        replacedLeaseWhileBound();
+        currentLeaseTimers();
+        stoppedAndRestarted();
+        configuredDefaultsAndForcedRebind();
+        serverRepliesOnlyToRebind();
+    }
+}
+
+@interface Hide {}
+@interface NonNull {}
+@interface Nullable {}
+
+// Seed the production client's transaction jitter and initial Solicit delay in all arms.
+class Random extends java.util.Random {
+    Random() {
+        super(482);
+    }
+}
+
+class SystemClock {
+    static long elapsedRealtime() {
+        return LeaseReplay.now;
+    }
+}
+
+class Log {
+    static void d(String tag, String message) {}
+    static void e(String tag, String message) {}
+    static void i(String tag, String message) {}
+    static void w(String tag, String message) {}
+}
+
+class Context {
+    final Map<String, WakeupMessage> alarms = new HashMap<>();
+
+    WakeupMessage alarm(String suffix) {
+        return alarms.get("Dhcp6Client.test0." + suffix);
+    }
+}
+
+class Handler {
+    final StateMachine target;
+
+    Handler(StateMachine target) {
+        this.target = target;
+    }
+}
+
+class WakeupMessage {
+    final Handler handler;
+    final int what;
+    LeaseReplay.Task task;
+    int deliveryCount;
+    boolean pending;
+
+    WakeupMessage(Context context, Handler handler, String tag, int what) {
+        context.alarms.put(tag, this);
+        this.handler = handler;
+        this.what = what;
+    }
+
+    void schedule(long deadline) {
+        cancel();
+        pending = true;
+        task = LeaseReplay.schedule(deadline, () -> {
+            deliveryCount++;
+            LeaseReplay.event("alarm", 0);
+            onAlarm();
+        });
+    }
+
+    void cancel() {
+        if (task != null) task.cancelled = true;
+        pending = false;
+    }
+
+    void onAlarm() {
+        if (!pending) return;
+        pending = false;
+        handler.target.dispatch(new Message(what, 0, null));
+    }
+}
+
+class Message {
+    final int what;
+    final int arg1;
+    final Object obj;
+
+    Message(int what, int arg1, Object obj) {
+        this.what = what;
+        this.arg1 = arg1;
+        this.obj = obj;
+    }
+}
+
+class State {
+    public void enter() {}
+    public void exit() {}
+
+    public boolean processMessage(Message message) {
+        return false;
+    }
+}
+
+class StateMachine {
+    protected static final boolean HANDLED = true;
+    protected static final boolean NOT_HANDLED = false;
+    final Handler handler = new Handler(this);
+    final List<Integer> results = new ArrayList<>();
+    final List<Integer> validLifetimes = new ArrayList<>();
+    private final Map<State, State> parents = new HashMap<>();
+    private State current;
+    private State next;
+
+    StateMachine(String tag, Handler parentHandler) {}
+
+    Handler getHandler() {
+        return handler;
+    }
+
+    void addState(State state) {
+        addState(state, null);
+    }
+
+    void addState(State state, State parent) {
+        parents.put(state, parent);
+    }
+
+    void setInitialState(State state) {
+        current = state;
+    }
+
+    void start() {
+        current.enter();
+    }
+
+    void transitionTo(State state) {
+        next = state;
+    }
+
+    void sendMessage(int what) {
+        sendMessageDelayed(what, 0);
+    }
+
+    void sendMessage(int what, Object obj) {
+        LeaseReplay.schedule(LeaseReplay.now, () -> dispatch(new Message(what, 0, obj)));
+    }
+
+    void sendMessage(int what, int arg1, int arg2, Object obj) {
+        LeaseReplay.schedule(LeaseReplay.now, () -> dispatch(new Message(what, arg1, obj)));
+    }
+
+    void sendMessageDelayed(int what, long delay) {
+        LeaseReplay.schedule(LeaseReplay.now + delay, () -> dispatch(new Message(what, 0, null)));
+    }
+
+    List<State> ancestors(State leaf) {
+        List<State> states = new ArrayList<>();
+        for (State state = leaf; state != null; state = parents.get(state)) states.add(state);
+        return states;
+    }
+
+    void dispatch(Message message) {
+        if (current == null) {
+            if (message.what == Dhcp6Client.CMD_DHCP6_RESULT) {
+                results.add(message.arg1);
+                if (message.arg1 == Dhcp6Client.DHCP6_PD_SUCCESS) {
+                    IaPrefixOption prefix = (IaPrefixOption) ((List<?>) message.obj).get(0);
+                    validLifetimes.add(prefix.valid);
+                }
+            }
+            return;
+        }
+        for (State state : ancestors(current)) {
+            if (state.processMessage(message)) break;
+        }
+        while (next != null) {
+            State target = next;
+            next = null;
+            List<State> exits = ancestors(current);
+            List<State> enters = ancestors(target);
+            while (!exits.isEmpty() && !enters.isEmpty()
+                    && exits.get(exits.size() - 1) == enters.get(enters.size() - 1)) {
+                exits.remove(exits.size() - 1);
+                enters.remove(enters.size() - 1);
+            }
+            for (State state : exits) state.exit();
+            current = target;
+            for (int i = enters.size() - 1; i >= 0; i--) enters.get(i).enter();
+        }
+    }
+
+    void quit() {
+        onQuitting();
+    }
+
+    protected void onQuitting() {}
+}
+
+class IpClient {
+    static final int DHCP6CLIENT_CMD_BASE = 1000;
+}
+
+class InterfaceParams {
+    final String name = "test0";
+    final byte[] macAddr = {0, 0, 0x5e, 0, 0x53, 1};
+}
+
+class DeviceConfigUtils {
+    static int getDeviceConfigPropertyInt(String namespace, String name, int defaultValue) {
+        return defaultValue;
+    }
+}
+
+class HexDump {
+    static String toHexString(byte[] bytes, int offset, int length) {
+        return "";
+    }
+}
+
+record SentPacket(int type, int id) {}
+
+class Dhcp6PacketDispatcher {
+    interface MessageHandler {
+        void accept(Dhcp6Packet packet, Object destination);
+    }
+
+    MessageHandler handler;
+    final List<SentPacket> sent = new ArrayList<>();
+
+    void registerHandler(MessageHandler value, int... messageTypes) {
+        handler = value;
+    }
+
+    void unregisterHandler(MessageHandler value) {
+        if (handler == value) handler = null;
+    }
+
+    int transmitPacket(ByteBuffer bytes) {
+        int type = bytes.get(0);
+        int id = bytes.getInt(0) & 0xffffff;
+        sent.add(new SentPacket(type, id));
+        LeaseReplay.event("network", bytes.limit() + 48);
+        return bytes.limit();
+    }
+}
+
+class IaPrefixOption {
+    static final int LENGTH = 25;
+    final int preferred;
+    final int valid;
+
+    IaPrefixOption(short length, int preferred, int valid, byte prefixLength, byte[] prefix) {
+        this.preferred = preferred;
+        this.valid = valid;
+    }
+
+    boolean isValid() {
+        return preferred >= 0 && valid >= preferred;
+    }
+}
+
+class Dhcp6Packet {
+    static final int STATUS_NO_PREFIX_AVAIL = 6;
+    static final int DHCP6_MESSAGE_TYPE_ADVERTISE = 2;
+    static final int DHCP6_MESSAGE_TYPE_REPLY = 7;
+    int transId;
+    boolean mRapidCommit;
+    PrefixDelegation lease;
+
+    static byte[] createClientDuid(byte[] mac) {
+        byte[] duid = {0, 3, 0, 1, 0, 0, 0, 0, 0, 0};
+        System.arraycopy(mac, 0, duid, 4, 6);
+        return duid;
+    }
+
+    boolean isValid(int expectedId, byte[] clientDuid) {
+        return transId == expectedId && lease.t1 >= 0 && lease.t2 >= 0
+                && (lease.t2 == 0 || lease.t2 >= lease.t1)
+                && Arrays.equals(clientDuid, createClientDuid(new InterfaceParams().macAddr));
+    }
+
+    PrefixDelegation getPrefixDelegation() {
+        return lease;
+    }
+
+    byte[] getServerDuid() {
+        return new byte[10];
+    }
+
+    Optional<Integer> getSolMaxRtMs() {
+        return Optional.empty();
+    }
+
+    static class PrefixDelegation {
+        final int t1;
+        final int t2;
+        final int statusCode = 0;
+        final List<IaPrefixOption> ipos;
+
+        PrefixDelegation(int iaid, int t1, int t2, List<IaPrefixOption> ipos) {
+            this.t1 = t1;
+            this.t2 = t2;
+            this.ipos = ipos;
+        }
+
+        long getMinimalPreferredLifetime() {
+            return ipos.stream().mapToInt(ipo -> ipo.preferred).filter(x -> x > 0)
+                    .min().orElseThrow();
+        }
+
+        long getMinimalValidLifetime() {
+            return ipos.stream().mapToInt(ipo -> ipo.valid).filter(x -> x > 0)
+                    .min().orElseThrow();
+        }
+
+        List<IaPrefixOption> getValidIaPrefixes() {
+            return ipos.stream().filter(IaPrefixOption::isValid).toList();
+        }
+
+        List<IaPrefixOption> getRenewableIaPrefixes() {
+            return getValidIaPrefixes().stream().filter(ipo -> ipo.valid > 0)
+                    .filter(ipo -> !(t1 == ipo.valid && t2 == ipo.valid)).toList();
+        }
+
+        ByteBuffer build() {
+            return build(ipos);
+        }
+
+        ByteBuffer build(List<IaPrefixOption> prefixes) {
+            return ByteBuffer.allocate(12 + (4 + IaPrefixOption.LENGTH) * prefixes.size());
+        }
+    }
+
+    // DHCPv6 header, DUID-LL client/server TLVs, elapsed-time TLV, IA_PD with one IA_PREFIX.
+    static int encodedLength(int type, boolean rapidCommit) {
+        int length = 4 + (4 + 10) + (4 + 12 + 4 + IaPrefixOption.LENGTH);
+        if (type == LeaseReplay.REQUEST || type == LeaseReplay.RENEW || type == LeaseReplay.REPLY) {
+            length += 4 + 10;
+        }
+        if (type != LeaseReplay.REPLY) length += 4 + 2;
+        if (rapidCommit) length += 4;
+        return length;
+    }
+
+    static ByteBuffer packet(int type, int id, boolean rapid) {
+        return ByteBuffer.allocate(encodedLength(type, rapid)).putInt(0, (type << 24) | id);
+    }
+
+    static ByteBuffer buildSolicitPacket(int id, long elapsed, byte[] iapd, byte[] duid,
+            boolean rapid) {
+        return packet(LeaseReplay.SOLICIT, id, rapid);
+    }
+
+    static ByteBuffer buildRequestPacket(int id, long elapsed, byte[] iapd, byte[] duid,
+            byte[] serverDuid) {
+        return packet(LeaseReplay.REQUEST, id, false);
+    }
+
+    static ByteBuffer buildRenewPacket(int id, long elapsed, byte[] iapd, byte[] duid,
+            byte[] serverDuid) {
+        return packet(LeaseReplay.RENEW, id, false);
+    }
+
+    static ByteBuffer buildRebindPacket(int id, long elapsed, byte[] iapd, byte[] duid) {
+        return packet(LeaseReplay.REBIND, id, false);
+    }
+}
+
+class Dhcp6ReplyPacket extends Dhcp6Packet {}
+class Dhcp6AdvertisePacket extends Dhcp6Packet {}
