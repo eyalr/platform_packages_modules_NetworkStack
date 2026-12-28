@@ -533,6 +533,46 @@ class Dhcp6AddrRegTrackerTest {
     }
 
     @Test
+    fun testRefresh_coalescesPreviouslyAcknowledgedPairAfterTimelyReply() {
+        val first = createGua("2001:db8::1", 64, 400_000, 400_000)
+        val second = createGua("2001:db8::2", 64, 404_000, 404_000)
+        val lp = LinkProperties().apply {
+            addLinkAddress(first)
+            addLinkAddress(second)
+        }
+        val packets = inOrder(packetDispatcher)
+        handler.postAndWait { tracker.start(InterfaceParams.getByName(IFNAME), lp) }
+        val initialFirst = expectAddrRegInformPacket(packets, first.address)
+        val initialSecond = expectAddrRegInformPacket(packets, second.address)
+        val messageHandler = expectMessageHandler()
+        messageHandler.handleMessage(buildAddrRegReply(initialFirst), initialFirst.mIaAddress)
+        messageHandler.handleMessage(buildAddrRegReply(initialSecond), initialSecond.mIaAddress)
+        handler.waitForIdle(TIMEOUT_MS)
+
+        val shortened = LinkProperties().apply {
+            addLinkAddress(first.copyWithNewLifetime(320_000, 320_000))
+            addLinkAddress(second.copyWithNewLifetime(324_000, 324_000))
+        }
+        handler.postAndWait { tracker.setLinkProperties(shortened) }
+        clearInvocations(alarmManager)
+        // Supersede a pending lifetime refresh. Both addresses retain their first-attempt proof.
+        val renewed = LinkProperties().apply {
+            addLinkAddress(first.copyWithNewLifetime(300_000, 300_000))
+            addLinkAddress(second.copyWithNewLifetime(304_000, 304_000))
+        }
+        handler.postAndWait { tracker.setLinkProperties(renewed) }
+        expectAlarmSet<AddressRegistrationAlarm>(inOrder(alarmManager)).advanceClockAndFire()
+        val firstRefresh = expectAddrRegInformPacket(packets, first.address)
+        verify(packetDispatcher, times(1)).transmitPacket(any(), eq(second.address as Inet6Address))
+
+        realtimeMs += 20
+        messageHandler.handleMessage(buildAddrRegReply(firstRefresh), firstRefresh.mIaAddress)
+        handler.waitForIdle(TIMEOUT_MS)
+        val secondRefresh = expectAddrRegInformPacket(packets, second.address)
+        assertTrue(secondRefresh.mValid > firstRefresh.mValid)
+    }
+
+    @Test
     fun testSupportTimeout_startsOnFirstPacket() {
         val ifaceParams = InterfaceParams.getByName(IFNAME)
         val lp = LinkProperties()

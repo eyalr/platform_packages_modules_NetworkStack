@@ -87,14 +87,21 @@ import java.util.stream.Collectors;
  *   <li>When an address is removed from the LinkProperties, its tracker is removed.
  * </ol>
  *
- * Message coalescing as described in RFC9686 is explicitly unsupported, because it is unclear how
- * the code should interact with retries. Realistically, address lifetimes are already synchronized,
- * so that coalescing would not be particularly useful anyway.
+ * A promptly acknowledged refresh can bring forward one nearby scheduled refresh on the same
+ * interface, as permitted by RFC9686 section 4.6.3. Each address retains its own packet and retry
+ * schedule.
  */
 @Hide
 public class Dhcp6AddrRegTracker {
     private static final String TAG = Dhcp6AddrRegTracker.class.getSimpleName();
     private static final boolean DBG = false;
+    // Leave 850 ms after the latest first retry (1,150 ms) for delivery slippage.
+    private static final long MIN_REFRESH_COALESCE_LEAD_MS = 2_000;
+    private static final long MAX_REFRESH_COALESCE_LEAD_MS = 5_000;
+    // Advance a companion only while the refresh and its reply are likely to share one radio wake.
+    private static final long MAX_REFRESH_COALESCE_REPLY_AGE_MS = 50;
+    private static final long MIN_COALESCED_REFRESH_LIFETIME_MS = 15_000;
+    private static final long NO_PRIOR_FIRST_ATTEMPT_SUCCESS = -1;
 
     private final Handler mHandler;
     private final Random mRandom;
@@ -244,6 +251,8 @@ public class Dhcp6AddrRegTracker {
         // Contains the IPv6 address to be registered including its preferred and valid lifetimes.
         // The IPv6 address to be registered.
         private final Link6Address mAddress;
+        // Send time of the previous registration acknowledged without a retransmission.
+        private final long mPriorFirstAttemptSuccessMs;
         // Keep track of the current retry count. mRetryCount is set to 0 when a reply is
         // received or the address is updated.
         private int mRetryCount;
@@ -258,9 +267,11 @@ public class Dhcp6AddrRegTracker {
         private int mTransId;
         // The timestamp at which the DHCPv6 message retransmission starts.
         private long mTransStartMs;
+        private boolean mMayAdvanceRefreshOnReply;
 
-        AddressTracker(Link6Address address, long eventTime) {
+        AddressTracker(Link6Address address, long eventTime, long priorFirstAttemptSuccessMs) {
             mAddress = address;
+            mPriorFirstAttemptSuccessMs = priorFirstAttemptSuccessMs;
             mRetryCount = 0;
             mIsScheduled = true;
             mEventTime = eventTime;
@@ -278,6 +289,27 @@ public class Dhcp6AddrRegTracker {
          */
         public final boolean isExpired(long nowMs) {
             return mIsScheduled && (nowMs >= mEventTime);
+        }
+
+        private long priorFirstAttemptSuccessForRefresh() {
+            if (mTransId == INVALID_TRANS_ID && mRetryCount == 1) return mTransStartMs;
+            if (mIsScheduled && mRetryCount == 0) return mPriorFirstAttemptSuccessMs;
+            return NO_PRIOR_FIRST_ATTEMPT_SUCCESS;
+        }
+
+        private boolean canCoalesceRefresh(long nowMs) {
+            return mPriorFirstAttemptSuccessMs != NO_PRIOR_FIRST_ATTEMPT_SUCCESS
+                    && mIsScheduled && mRetryCount == 0 && hasCoalescingLifetime(nowMs);
+        }
+
+        private boolean hasCoalescingLifetime(long nowMs) {
+            return mAddress.getPreferredLifetimeMs(nowMs) > MIN_COALESCED_REFRESH_LIFETIME_MS
+                    && mAddress.getValidLifetimeMs(nowMs) > MIN_COALESCED_REFRESH_LIFETIME_MS;
+        }
+
+        private boolean isTimelyRefreshReply(long nowMs) {
+            return nowMs - mTransStartMs <= MAX_REFRESH_COALESCE_REPLY_AGE_MS
+                    && hasCoalescingLifetime(nowMs);
         }
 
         /**
@@ -353,7 +385,7 @@ public class Dhcp6AddrRegTracker {
             HandlerUtils.ensureRunningOnHandlerThread(mHandler);
             final long nowMs = mDeps.elapsedRealtime();
             if (!mIsStarted || stopIfSupportTimedOut(nowMs)) return;
-            dispatchRegistration(nowMs);
+            dispatchRegistration(nowMs, null /* acknowledgedRefresh */);
         }
 
         // Note that repeated calls to schedule overwrite the previous alarm time.
@@ -499,7 +531,8 @@ public class Dhcp6AddrRegTracker {
         boolean hasUpdate = false;
         for (Link6Address la : addressDiff.added) {
             hasUpdate = true;
-            mTrackedAddresses.put(la.getAddress(), new AddressTracker(la, nowMs));
+            mTrackedAddresses.put(la.getAddress(),
+                    new AddressTracker(la, nowMs, NO_PRIOR_FIRST_ATTEMPT_SUCCESS));
         }
 
         for (Link6Address la : addressDiff.removed) {
@@ -539,11 +572,12 @@ public class Dhcp6AddrRegTracker {
             final long addrRegRefreshInterval = addrRegRefreshInterval(newValidMs);
 
             final long refreshMs = Math.min(nowMs + addrRegRefreshInterval, nextAddrRegRefreshTime);
-            mTrackedAddresses.put(la.getAddress(), new AddressTracker(la, refreshMs));
+            mTrackedAddresses.put(la.getAddress(), new AddressTracker(la, refreshMs,
+                    tracker.priorFirstAttemptSuccessForRefresh()));
         }
 
         if (hasUpdate) {
-            dispatchRegistration(nowMs);
+            dispatchRegistration(nowMs, null /* acknowledgedRefresh */);
         }
     }
 
@@ -579,21 +613,53 @@ public class Dhcp6AddrRegTracker {
      * Send all address registration messages where the timer has expired and schedule the next
      * timer.
      */
-    private void dispatchRegistration(long nowMs) {
+    private void dispatchRegistration(long nowMs, @Nullable AddressTracker acknowledgedRefresh) {
+        boolean mayAdvanceOnReply = acknowledgedRefresh == null;
         for (AddressTracker tracker : mTrackedAddresses.values()) {
             if (!tracker.isExpired(nowMs)) continue;
-
-            // If no packet is received within 15s of the first packet, address registration is
-            // stopped.
-            mSupportTimeoutAlarm.scheduleOnce();
-
-            // DHCPv6 ADDR-REG-INFORM message MUST be sent from the address being registered
-            // per RFC9686 section 4.2.
-            final Dhcp6AddrRegInformPacket packet = tracker.getAddrRegInformPacket(nowMs);
-            mDhcp6PacketDispatcher.transmitPacket(packet.buildPacket(), packet.mIaAddress);
-            tracker.maybeScheduleNextEvent(nowMs);
+            // Nominate at most one naturally due refresh per dispatch.
+            tracker.mMayAdvanceRefreshOnReply = mayAdvanceOnReply
+                    && tracker.canCoalesceRefresh(nowMs);
+            mayAdvanceOnReply &= !tracker.mMayAdvanceRefreshOnReply;
+            sendRegistration(tracker, nowMs);
+        }
+        if (acknowledgedRefresh != null) {
+            // A refresh sent early here cannot nominate another companion when its reply arrives.
+            final long sendTimeMs = mDeps.elapsedRealtime();
+            if (acknowledgedRefresh.isTimelyRefreshReply(sendTimeMs)) {
+                final AddressTracker nextRefresh =
+                        findCoalescibleRefresh(sendTimeMs, acknowledgedRefresh);
+                if (nextRefresh != null) sendRegistration(nextRefresh, sendTimeMs);
+            }
         }
         scheduleNextTimer();
+    }
+
+    @Nullable
+    private AddressTracker findCoalescibleRefresh(long nowMs, AddressTracker acknowledgedRefresh) {
+        AddressTracker next = null;
+        for (AddressTracker tracker : mTrackedAddresses.values()) {
+            final long leadMs = tracker.mEventTime - nowMs;
+            // Both previous registrations were acknowledged from sends in the same millisecond.
+            if (tracker.mPriorFirstAttemptSuccessMs == acknowledgedRefresh.mPriorFirstAttemptSuccessMs
+                    && leadMs >= MIN_REFRESH_COALESCE_LEAD_MS
+                    && leadMs <= MAX_REFRESH_COALESCE_LEAD_MS
+                    && (next == null || tracker.mEventTime < next.mEventTime)
+                    && tracker.canCoalesceRefresh(nowMs)) {
+                next = tracker;
+            }
+        }
+        return next;
+    }
+
+    private void sendRegistration(AddressTracker tracker, long nowMs) {
+        // Stop registration if no reply is received within 15s of the first packet.
+        mSupportTimeoutAlarm.scheduleOnce();
+
+        // RFC9686 section 4.2 requires sending from the address being registered.
+        final Dhcp6AddrRegInformPacket packet = tracker.getAddrRegInformPacket(nowMs);
+        mDhcp6PacketDispatcher.transmitPacket(packet.buildPacket(), packet.mIaAddress);
+        tracker.maybeScheduleNextEvent(nowMs);
     }
 
     private void onReceiveReply(@NonNull Dhcp6Packet packet, @Nullable Inet6Address dst) {
@@ -633,7 +699,9 @@ public class Dhcp6AddrRegTracker {
         // Safe to call multiple times.
         mSupportTimeoutAlarm.cancel();
 
+        final boolean mayAdvanceRefresh = tracker.mMayAdvanceRefreshOnReply
+                && tracker.mRetryCount == 1 && tracker.isTimelyRefreshReply(nowMs);
         tracker.markRegistrationSuccess(nowMs);
-        dispatchRegistration(nowMs);
+        dispatchRegistration(nowMs, mayAdvanceRefresh ? tracker : null);
     }
 }
