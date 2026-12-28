@@ -1,0 +1,223 @@
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.util.ArrayDeque;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Random;
+
+class RefreshReplay {
+    static final boolean HANDLED = true, NOT_HANDLED = false;
+    static final int CMD_KICK = 1, CMD_RECEIVED_PACKET = 2, CMD_RENEW_DHCP = 3,
+            CMD_REFRESH_LINKADDRESS = 4, CMD_REBIND_DHCP = 5, CMD_EXPIRE_DHCP = 6,
+            CMD_CLEAR_LINKADDRESS = 7;
+    static final int DHCP_FAILURE = 1, DHCP_REFRESH_FAILURE = 2;
+    static final int CONFIG_MINIMUM_LEASE = 60, DEFAULT_MINIMUM_LEASE = 60;
+    static final int SECONDS = 1000, FIRST_TIMEOUT_MS = SECONDS, MAX_TIMEOUT_MS = 512 * SECONDS;
+    static final int INITIAL_LEASE_S = 240, RENEWED_LEASE_S = 400;
+    static final String TAG = "replay", EVENT_RENEWING_BOUND = "renew", EVENT_INITIAL_BOUND = "bind";
+    static final Inet4Address INADDR_ANY = ip(0), INADDR_BROADCAST = ip(255), SERVER = ip(1);
+    static String scenario, arm;
+    static long now;
+    static boolean candidate;
+
+    static void check(boolean ok, String message) {
+        if (!ok) throw new AssertionError(arm + " " + scenario + " " + message);
+    }
+
+    static void event(String kind, int bytes) {
+        System.out.printf("%s,%s,%d,%d,%d,%s%n", scenario, arm, now, 1, bytes, kind);
+    }
+
+    static Inet4Address ip(int last) {
+        try {
+            return (Inet4Address) InetAddress.getByAddress(new byte[]{(byte) 192, 0, 2, (byte) last});
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    static class SystemClock {
+        static long elapsedRealtime() { return now; }
+    }
+    static class Log {
+        static void d(String tag, String message) {}
+        static void e(String tag, String message) {}
+    }
+    static class Message {
+        final int what, arg1;
+        final Object obj;
+        Message(int what, int arg1, Object obj) { this.what = what; this.arg1 = arg1; this.obj = obj; }
+    }
+    static class State {
+        void enter() {}
+        void exit() {}
+        boolean processMessage(Message message) { return NOT_HANDLED; }
+    }
+    static class LoggingState extends State {}
+    static class TimeoutState extends LoggingState {}
+    static class Address {
+        InetAddress getAddress() { return ip(2); }
+    }
+    static class DhcpResults {
+        final Address ipAddress = ADDRESS;
+        final Inet4Address serverAddress = SERVER;
+        final int seconds;
+        DhcpResults(int seconds) { this.seconds = seconds; }
+    }
+    static final Address ADDRESS = new Address();
+    static class DhcpPacket {
+        final int seconds;
+        DhcpPacket(int seconds) { this.seconds = seconds; }
+        DhcpResults toDhcpResults() { return new DhcpResults(seconds); }
+        long getLeaseTimeMillis(int min) { return seconds < 0 ? 0 : 1000L * Math.max(min, seconds); }
+    }
+    static class DhcpAckPacket extends DhcpPacket {
+        DhcpAckPacket(int seconds) { super(seconds); }
+    }
+    static class DhcpNakPacket extends DhcpPacket {
+        DhcpNakPacket() { super(0); }
+    }
+    static class WakeupMessage {
+        final int what;
+        long when = Long.MAX_VALUE;
+        WakeupMessage(int what) { this.what = what; }
+        void schedule(long time) { when = time; }
+        void cancel() { when = Long.MAX_VALUE; }
+    }
+
+    static class Dhcp {
+        final WakeupMessage mRenewAlarm = new WakeupMessage(CMD_RENEW_DHCP);
+        final WakeupMessage mRebindAlarm = new WakeupMessage(CMD_REBIND_DHCP);
+        final WakeupMessage mExpiryAlarm = new WakeupMessage(CMD_EXPIRE_DHCP);
+        final WakeupMessage mKickAlarm = new WakeupMessage(CMD_KICK);
+        final List<WakeupMessage> alarms = List.of(mRenewAlarm, mRebindAlarm, mExpiryAlarm, mKickAlarm);
+        final ArrayDeque<Message> queue = new ArrayDeque<>();
+        final State mDhcpHaveLeaseState = new DhcpHaveLeaseState();
+        final State mDhcpBoundState = new DhcpBoundState();
+        final State mDhcpRenewingState = new DhcpRenewingState();
+        final State mDhcpRebindingState = new DhcpRebindingState();
+        final State mDhcpRefreshingAddressState = new DhcpRefreshingAddressState();
+        final State mWaitBeforeRenewalState = new State();
+        // Model successful address configuration on the same handler tick.
+        final State mConfiguringInterfaceState = new State() {
+            @Override void enter() { transitionTo(mDhcpBoundState); }
+        };
+        final State mStoppedState = new State(), mDhcpInitState = new State();
+        final Random mRandom = new Random(0);
+        final Dependencies mDependencies = new Dependencies();
+        long mDhcpLeaseExpiry, mT2, mLastBoundExitTime, mLastInitEnterTime;
+        DhcpResults mDhcpLease;
+        State state;
+        State next;
+        Object mUdpSock;
+        int requests, acks, failures, wakeups;
+        Dhcp() {
+            now = 0;
+            setDhcpLeaseExpiry(new DhcpAckPacket(INITIAL_LEASE_S));
+            mDhcpLease = new DhcpResults(INITIAL_LEASE_S);
+            state = mDhcpBoundState;
+            state.enter();
+        }
+
+        static class Dependencies {
+            int getIntDeviceConfig(int key, int def) { return def; }
+        }
+        void deliver(Message message) {
+            if (!state.processMessage(message) && state != mStoppedState) {
+                mDhcpHaveLeaseState.processMessage(message);
+            }
+            while (next != null) {
+                state.exit();
+                state = next;
+                next = null;
+                if (state == mStoppedState || state == mDhcpInitState) mDhcpHaveLeaseState.exit();
+                state.enter();
+            }
+            while (!queue.isEmpty()) deliver(queue.removeFirst());
+        }
+        void dispatch(int what) { deliver(new Message(what, 0, null)); }
+        void ack(int seconds) { deliver(new Message(CMD_RECEIVED_PACKET, 0, new DhcpAckPacket(seconds))); }
+        void advance(long time) {
+            while (true) {
+                WakeupMessage alarm = alarms.stream().min(Comparator.comparingLong(a -> a.when)).get();
+                if (alarm.when > time) break;
+                now = alarm.when;
+                alarm.cancel();
+                ++wakeups;
+                event("alarm", 0);
+                dispatch(alarm.what);
+            }
+            now = time;
+        }
+
+        void transitionTo(State to) { next = to; }
+        void preDhcpTransitionTo(State wait, State to) { transitionTo(to); }
+        boolean connectUdpSock(InetAddress address) { return true; }
+        boolean initUdpSocket() { return true; }
+        void closeSocketQuietly(Object socket) {}
+        void sendMessage(int what) { queue.add(new Message(what, 0, null)); }
+        void sendMessageToController(int what) {}
+        void logState(String name, int time) {}
+        void startNewTransaction() {}
+        boolean isSlowRetransmissionEnabled() { return true; }
+        boolean isValidPacket(DhcpPacket packet) { return true; }
+        boolean maybeTransitionToIpv6OnlyWaitState(DhcpPacket packet) { return false; }
+        void acceptDhcpResults(DhcpResults results, String name) {
+            mDhcpLease = results;
+            ++acks;
+        }
+        void clearDhcpState() { mDhcpLease = null; mDhcpLeaseExpiry = 0; }
+        void notifyFailure(int reason) { ++failures; }
+        boolean sendRequestPacket(Inet4Address client, Inet4Address request, Inet4Address server,
+                Inet4Address destination) {
+            ++requests;
+            event("network", 300);
+            return true;
+        }
+
+        /* DHCP */
+    }
+
+    static void dhcpCases() {
+        scenario = "dhcp-roam-pending";
+        Dhcp dhcp = new Dhcp();
+        dhcp.advance(119_700);
+        dhcp.dispatch(CMD_REFRESH_LINKADDRESS);
+        dhcp.advance(211_000);
+        dhcp.ack(RENEWED_LEASE_S);
+        dhcp.advance(240_000);
+        check(dhcp.acks == 1 && dhcp.failures == 0 && dhcp.requests == 7,
+                "finite refresh should complete with identical retries");
+        check(dhcp.wakeups == (candidate ? 6 : 8), "obsolete T1 and T2");
+        check(dhcp.mRenewAlarm.when == 411_000 && dhcp.mRebindAlarm.when == 561_000
+                && dhcp.mExpiryAlarm.when == 611_000, "renewed finite lease deadlines");
+
+        scenario = "dhcp-roam-infinite";
+        dhcp = new Dhcp();
+        dhcp.advance(119_700);
+        dhcp.dispatch(CMD_REFRESH_LINKADDRESS);
+        dhcp.advance(119_900);
+        dhcp.ack(-1);
+        dhcp.advance(240_000);
+        check(dhcp.acks == 1, "original refresh ACK must be applied");
+        check(dhcp.requests == (candidate ? 1 : 4), "obsolete finite lease requests");
+        check(dhcp.failures == (candidate ? 0 : 1), "old expiry must not drop the infinite lease");
+        check(dhcp.wakeups == (candidate ? 0 : 4), "old alarm deliveries after infinite lease");
+        if (candidate) {
+            dhcp.dispatch(CMD_EXPIRE_DHCP);
+            check(dhcp.failures == 0, "already-delivered old expiry");
+        }
+
+        scenario = "dhcp-normal-expiry";
+        dhcp = new Dhcp();
+        dhcp.advance(240_000);
+        check(dhcp.requests == 3 && dhcp.failures == 1 && dhcp.wakeups == 4,
+                "normal finite renewal, slow retry, rebind and expiry");
+    }
+
+    public static void main(String[] args) {
+        arm = args[0];
+        candidate = arm.equals("candidate");
+        dhcpCases();
+    }
+}

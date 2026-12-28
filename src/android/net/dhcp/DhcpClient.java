@@ -1551,6 +1551,8 @@ public class DhcpClient extends StateMachine {
         public boolean processMessage(Message message) {
             switch (message.what) {
                 case CMD_EXPIRE_DHCP:
+                    // A callback for the previous lease may already have been dispatched.
+                    if (mDhcpLeaseExpiry == 0) return HANDLED;
                     Log.d(TAG, "Lease expired!");
                     notifyFailure(DHCP_FAILURE);
                     transitionTo(mStoppedState);
@@ -1875,6 +1877,8 @@ public class DhcpClient extends StateMachine {
         @Override
         public void exit() {
             super.exit();
+            // Only BoundState handles T1. A successful reacquisition will schedule a new T1.
+            mRenewAlarm.cancel();
             mLastBoundExitTime = SystemClock.elapsedRealtime();
         }
 
@@ -1956,6 +1960,11 @@ public class DhcpClient extends StateMachine {
                         return;
                     }
                     setDhcpLeaseExpiry(packet);
+                    mRebindAlarm.cancel();
+                    if (mDhcpLeaseExpiry == 0) {
+                        // The old finite lease must not expire this new infinite lease.
+                        mExpiryAlarm.cancel();
+                    }
                     // Updating our notion of DhcpResults here only causes the
                     // DNS servers and routes to be updated in LinkProperties
                     // in IpManager and by any overridden relevant handlers of
@@ -2076,6 +2085,13 @@ public class DhcpClient extends StateMachine {
     class DhcpRefreshingAddressState extends DhcpRebindingBaseState {
         DhcpRefreshingAddressState() {
             mLeaseMsg = "Refreshing address";
+        }
+
+        @Override
+        public void enter() {
+            // The post-roam refresh is already broadcasting. T2 is handled only in RenewingState.
+            mRebindAlarm.cancel();
+            super.enter();
         }
 
         @Override

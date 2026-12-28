@@ -3106,6 +3106,40 @@ public abstract class IpClientIntegrationTestCommon {
                 false /* shouldReplyNakOnRoam */);
     }
 
+    @Test @SignatureRequiredTest(reason = "Need to mock the DHCP lease alarms")
+    public void testDhcpRoamingCancelsSupersededLeaseAlarms() throws Exception {
+        performDhcpHandshake(true /* isSuccessLease */, TEST_LEASE_DURATION_S,
+                false /* shouldReplyRapidCommitAck */, TEST_DEFAULT_MTU,
+                false /* isDhcpIpConflictDetectEnabled */, null /* captivePortalApiUrl */,
+                "\"0001docomo\"" /* displayName */, null /* scanResultInfo */,
+                new Layer2Information(TEST_L2KEY, TEST_CLUSTER,
+                        MacAddress.fromString(TEST_DEFAULT_BSSID)));
+        verifyIPv4OnlyProvisioningSuccess(Collections.singletonList(CLIENT_ADDR));
+
+        final Handler handler = mDependencies.mDhcpClient.getHandler();
+        final InOrder alarms = inOrder(mAlarm);
+        final OnAlarmListener renew = expectAlarmSet(alarms, "RENEW", 1800, handler);
+        final OnAlarmListener rebind = expectAlarmSet(alarms, "REBIND", 3150, handler);
+        final OnAlarmListener expiry = expectAlarmSet(alarms, "EXPIRY", 3600, handler);
+
+        forceLayer2Roaming();
+        final DhcpPacket request = getNextDhcpPacket();
+        assertDhcpRequestForReacquire(request);
+        expectAlarmCancelled(alarms, renew);
+        expectAlarmCancelled(alarms, rebind);
+        verify(mAlarm, never()).cancel(eq(expiry));
+
+        clearInvocations(mCb, mIpMemoryStore);
+        mPacketReader.sendResponse(buildDhcpAckPacket(request, CLIENT_ADDR, INFINITE_LEASE,
+                (short) TEST_DEFAULT_MTU, false /* rapidCommit */, null /* captivePortalApiUrl */));
+        expectAlarmCancelled(alarms, expiry);
+        assertIpMemoryStoreNetworkAttributes(INFINITE_LEASE, System.currentTimeMillis(),
+                TEST_DEFAULT_MTU);
+        handler.post(expiry::onAlarm);
+        HandlerUtils.waitForIdle(handler, TEST_TIMEOUT_MS);
+        verify(mCb, never()).onProvisioningFailure(any());
+    }
+
     @Test @SignatureRequiredTest(reason = "TODO: evaluate whether signature perms are required")
     public void testDhcpRoaming_invalidBssid() throws Exception {
         doDhcpRoamingTest(false /* hasMismatchedIpAddress */, "\"0001docomo\"" /* display name */,
