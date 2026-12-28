@@ -49,6 +49,7 @@ import org.mockito.Mockito.any
 import org.mockito.Mockito.anyByte
 import org.mockito.Mockito.anyInt
 import org.mockito.Mockito.anyLong
+import org.mockito.Mockito.clearInvocations
 import org.mockito.Mockito.doReturn
 import org.mockito.Mockito.eq
 import org.mockito.Mockito.inOrder
@@ -91,7 +92,8 @@ class Dhcp6AddrRegTrackerTest {
     /** Convenience class to hold captured Alarm information */
     private inner class Alarm(
         val scheduledMs: Long,
-        val listener: AlarmManager.OnAlarmListener
+        val listener: AlarmManager.OnAlarmListener,
+        val alarmType: Int
     ) {
         fun advanceClockAndFire() {
             realtimeMs = scheduledMs
@@ -104,8 +106,9 @@ class Dhcp6AddrRegTrackerTest {
     ): Alarm {
         val time = ArgumentCaptor.forClass(Long::class.java)
         val cb = ArgumentCaptor.forClass(T::class.java)
-        inOrder.verify(alarmManager).setExact(anyInt(), time.capture(), any(), cb.capture(), any())
-        return Alarm(time.value, cb.value)
+        val type = ArgumentCaptor.forClass(Int::class.java)
+        inOrder.verify(alarmManager).setExact(type.capture(), time.capture(), any(), cb.capture(), any())
+        return Alarm(time.value, cb.value, type.value)
     }
 
     private inline fun <reified T : AlarmManager.OnAlarmListener> verifyNeverScheduled(
@@ -459,6 +462,74 @@ class Dhcp6AddrRegTrackerTest {
 
         // Ensure the tracker is stopped.
         inOrder.verify(packetDispatcher, never()).transmitPacket(any(), any())
+    }
+
+    @Test
+    fun testSupportTimeout_blocksRetryBeforeDeferredAlarmDelivery() {
+        val address = createGua("2001:db8::1", 64, 60_000, 120_000)
+        val lp = LinkProperties().apply { addLinkAddress(address) }
+        val inOrder = inOrder(alarmManager, packetDispatcher)
+        handler.postAndWait { tracker.start(InterfaceParams.getByName(IFNAME), lp) }
+        val support = expectAlarmSet<SupportTimeoutAlarm>(inOrder)
+        assertEquals(AlarmManager.ELAPSED_REALTIME, support.alarmType)
+        expectAddrRegInformPacket(inOrder, address.address)
+        val retry = expectAlarmSet<AddressRegistrationAlarm>(inOrder)
+        assertEquals(AlarmManager.ELAPSED_REALTIME_WAKEUP, retry.alarmType)
+
+        realtimeMs = support.scheduledMs
+        handler.postAndWait { retry.listener.onAlarm() }
+        inOrder.verify(packetDispatcher).unregisterHandler(any())
+        verify(packetDispatcher, times(1)).transmitPacket(any(), any())
+    }
+
+    @Test
+    fun testSupportTimeout_ignoresPriorSessionCallback() {
+        val lp = LinkProperties().apply {
+            addLinkAddress(createGua("2001:db8::1", 64, 60_000, 120_000))
+        }
+        val params = InterfaceParams.getByName(IFNAME)
+        val inOrder = inOrder(alarmManager, packetDispatcher)
+        handler.postAndWait { tracker.start(params, lp) }
+        val first = expectAlarmSet<SupportTimeoutAlarm>(inOrder)
+        realtimeMs = 1_000
+        handler.postAndWait {
+            tracker.reset()
+            tracker.start(params, lp)
+        }
+        val second = expectAlarmSet<SupportTimeoutAlarm>(inOrder)
+
+        first.advanceClockAndFire()
+        verify(packetDispatcher, times(1)).unregisterHandler(any())
+        second.advanceClockAndFire()
+        verify(packetDispatcher, times(2)).unregisterHandler(any())
+    }
+
+    @Test
+    fun testSupportTimeout_armsLaterRetryOnlyAfterTimelyReply() {
+        val first = createGua("2001:db8::1", 64, 60_000, 120_000)
+        val second = createGua("2001:db8::2", 64, 60_000, 120_000)
+        val lp = LinkProperties().apply { addLinkAddress(first) }
+        val inOrder = inOrder(alarmManager, packetDispatcher)
+        handler.postAndWait { tracker.start(InterfaceParams.getByName(IFNAME), lp) }
+        val inform = expectAddrRegInformPacket(inOrder, first.address)
+        repeat(3) {
+            expectAlarmSet<AddressRegistrationAlarm>(inOrder).advanceClockAndFire()
+            expectAddrRegInformPacket(inOrder, first.address)
+        }
+        realtimeMs = 14_500
+        clearInvocations(alarmManager)
+        lp.addLinkAddress(second)
+        handler.postAndWait { tracker.setLinkProperties(lp) }
+        verify(alarmManager, never()).setExact(
+            anyInt(), anyLong(), any(), any(AddressRegistrationAlarm::class.java), any()
+        )
+
+        realtimeMs = 14_999
+        expectMessageHandler().handleMessage(buildAddrRegReply(inform), inform.mIaAddress)
+        handler.waitForIdle(TIMEOUT_MS)
+        val retry = expectAlarmSet<AddressRegistrationAlarm>(inOrder(alarmManager))
+        assertTrue(retry.scheduledMs > 15_000)
+        assertEquals(AlarmManager.ELAPSED_REALTIME_WAKEUP, retry.alarmType)
     }
 
     @Test

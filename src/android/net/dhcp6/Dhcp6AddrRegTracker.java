@@ -99,17 +99,21 @@ public class Dhcp6AddrRegTracker {
     private final Handler mHandler;
     private final Random mRandom;
     private final Dhcp6PacketDispatcher mDhcp6PacketDispatcher;
-    private final Dhcp6PacketDispatcher.MessageHandler mDhcp6MessageHandler;
+    @Nullable
+    private Dhcp6PacketDispatcher.MessageHandler mDhcp6MessageHandler;
     private final Map<Inet6Address, AddressTracker> mTrackedAddresses = new ArrayMap<>();
     private final AlarmManager mAlarmManager;
     private final AddressRegistrationAlarm mAddressRegistrationAlarm = new AddressRegistrationAlarm();
-    private final SupportTimeoutAlarm mSupportTimeoutAlarm = new SupportTimeoutAlarm();
+    // Non-null while started. A restarted tracker owns a fresh listener.
+    @Nullable
+    private SupportTimeoutAlarm mSupportTimeoutAlarm;
     private final String mInterfaceName;
 
     // Guaranteed non-null after start() is called.
     @Nullable
     private byte[] mClientDuid;
     private boolean mIsStarted = false;
+    private long mSessionId;
     /** mIsForceStopped is set to true when the SupportTimeoutAlarm fires. */
     private boolean mIsForceStopped = false;
 
@@ -127,14 +131,12 @@ public class Dhcp6AddrRegTracker {
         }
     }
 
-    // TODO: use RealtimeScheduler for this alarm to prevent needlessly waking the
-    // device when it fires.
     @VisibleForTesting
     public class SupportTimeoutAlarm implements AlarmManager.OnAlarmListener {
         // With MRC = 3, all packets are sent in under 10s.
         private static final long SUPPORT_TIMEOUT_MS = 15_000;
 
-        private boolean mIsScheduled = false;
+        private long mDeadlineMs;
         private boolean mEverScheduled = false;
 
         // If this alarm fires, it indicates that no reply packets were received. This most likely
@@ -148,39 +150,37 @@ public class Dhcp6AddrRegTracker {
         public void onAlarm() {
             HandlerUtils.ensureRunningOnHandlerThread(mHandler);
 
-            // It is possible that a reply was just processed.
-            // TODO: this might need a specific instance check, because Dhcp6AddrRegTracker is final
-            // inside IpClient, meaning that onAlarm could be called across IpClient restarts. To
-            // fix this, forceStop() can explicitly set mSupportTimeoutAlarm to null, and a new
-            // instance can be created inside dispatchRegistration().
-            if (!mIsScheduled) return;
+            if (mSupportTimeoutAlarm != this || !isExpired(mDeps.elapsedRealtime())) return;
+            mDeadlineMs = 0;
             forceStop();
         }
 
-        /** Schedule the alarm timer on the first call, else do nothing until reset(). */
+        /** Schedule the alarm on the first registration attempt of this session. */
         public void scheduleOnce() {
             if (mEverScheduled) return;
 
-            mIsScheduled = true;
             mEverScheduled = true;
             final String tag = TAG + "." + mInterfaceName + ".SUPPORT_TIMEOUT";
-            final long timeMs = mDeps.elapsedRealtime() + SUPPORT_TIMEOUT_MS;
-            mAlarmManager.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, timeMs, tag, this,
+            mDeadlineMs = mDeps.elapsedRealtime() + SUPPORT_TIMEOUT_MS;
+            // This alarm only cleans up idle state. Late network events check the same deadline
+            // because delivery of non-wakeup alarms may be deferred.
+            mAlarmManager.setExact(AlarmManager.ELAPSED_REALTIME, mDeadlineMs, tag, this,
                     mHandler);
         }
 
         /** Cancels the alarm iff it is currently scheduled. */
         public void cancel() {
-            if (!mIsScheduled) return;
-
-            mIsScheduled = false;
+            if (mDeadlineMs == 0) return;
+            mDeadlineMs = 0;
             mAlarmManager.cancel(this);
         }
 
-        /** Reset to initial state. */
-        public void reset() {
-            cancel();
-            mEverScheduled = false;
+        private boolean isExpired(long nowMs) {
+            return mDeadlineMs != 0 && nowMs >= mDeadlineMs;
+        }
+
+        private boolean canRetryAt(long eventTimeMs) {
+            return mDeadlineMs == 0 || eventTimeMs < mDeadlineMs;
         }
     }
 
@@ -351,7 +351,9 @@ public class Dhcp6AddrRegTracker {
         @Override
         public void onAlarm() {
             HandlerUtils.ensureRunningOnHandlerThread(mHandler);
-            dispatchRegistration(mDeps.elapsedRealtime());
+            final long nowMs = mDeps.elapsedRealtime();
+            if (!mIsStarted || stopIfSupportTimedOut(nowMs)) return;
+            dispatchRegistration(nowMs);
         }
 
         // Note that repeated calls to schedule overwrite the previous alarm time.
@@ -384,7 +386,6 @@ public class Dhcp6AddrRegTracker {
         mInterfaceName = ifName;
         mRandom = new Random();
         mDhcp6PacketDispatcher = dispatcher;
-        mDhcp6MessageHandler = (packet, dst) -> mHandler.post(() -> onReceiveReply(packet, dst));
         mDeps = deps;
     }
 
@@ -394,10 +395,19 @@ public class Dhcp6AddrRegTracker {
         // If the tracker was force stopped, it indicates that the network does not support address
         // registration. Do not restart the mechanism until it was reset, which usually happens when
         // IpClient exits RunningState.
-        if (mIsStarted || mIsForceStopped) return;
+        if (mIsStarted) {
+            stopIfSupportTimedOut(mDeps.elapsedRealtime());
+            return;
+        }
+        if (mIsForceStopped) return;
 
         mIsStarted = true;
+        mSupportTimeoutAlarm = new SupportTimeoutAlarm();
         mClientDuid = Dhcp6Packet.createClientDuid(params.macAddr);
+        final long sessionId = ++mSessionId;
+        mDhcp6MessageHandler = (packet, dst) -> mHandler.post(() -> {
+            if (mIsStarted && mSessionId == sessionId) onReceiveReply(packet, dst);
+        });
         mDhcp6PacketDispatcher.registerHandler(
                 mDhcp6MessageHandler,
                 Dhcp6Packet.DHCP6_MESSAGE_TYPE_ADDR_REG_REPLY
@@ -413,9 +423,17 @@ public class Dhcp6AddrRegTracker {
         mIsForceStopped = true;
         mIsStarted = false;
         mDhcp6PacketDispatcher.unregisterHandler(mDhcp6MessageHandler);
+        mDhcp6MessageHandler = null;
         mAddressRegistrationAlarm.cancel();
-        mSupportTimeoutAlarm.reset();
+        mSupportTimeoutAlarm.cancel();
+        mSupportTimeoutAlarm = null;
         mTrackedAddresses.clear();
+    }
+
+    private boolean stopIfSupportTimedOut(long nowMs) {
+        if (mSupportTimeoutAlarm == null || !mSupportTimeoutAlarm.isExpired(nowMs)) return false;
+        forceStop();
+        return true;
     }
 
     /** Stops the address registration tracker and "primes" for restart. */
@@ -457,6 +475,7 @@ public class Dhcp6AddrRegTracker {
         if (!mIsStarted) return;
 
         final long nowMs = mDeps.elapsedRealtime();
+        if (stopIfSupportTimedOut(nowMs)) return;
 
         // Collect the LinkAddresses from all AddressTracker objects and compare them against
         // the new LinkProperties. Note that incompatible addresses, such as IPv4 or link-local
@@ -550,6 +569,8 @@ public class Dhcp6AddrRegTracker {
             nextEvent = Math.min(nextEvent, tracker.mEventTime);
         }
         if (nextEvent == Long.MAX_VALUE) return;
+        // Keep the event times so a valid reply before the deadline can still arm a later retry.
+        if (!mSupportTimeoutAlarm.canRetryAt(nextEvent)) return;
 
         mAddressRegistrationAlarm.schedule(nextEvent);
     }
@@ -577,6 +598,8 @@ public class Dhcp6AddrRegTracker {
 
     private void onReceiveReply(@NonNull Dhcp6Packet packet, @Nullable Inet6Address dst) {
         HandlerUtils.ensureRunningOnHandlerThread(mHandler);
+        final long nowMs = mDeps.elapsedRealtime();
+        if (!mIsStarted || stopIfSupportTimedOut(nowMs)) return;
 
         if (DBG) Log.d(TAG, "Received packet: " + packet);
         if (!(packet instanceof Dhcp6AddrRegReplyPacket)) return;
@@ -610,7 +633,6 @@ public class Dhcp6AddrRegTracker {
         // Safe to call multiple times.
         mSupportTimeoutAlarm.cancel();
 
-        final long nowMs = mDeps.elapsedRealtime();
         tracker.markRegistrationSuccess(nowMs);
         dispatchRegistration(nowMs);
     }
