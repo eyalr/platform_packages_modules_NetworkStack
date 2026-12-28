@@ -9076,11 +9076,10 @@ class ApfFilterTest {
         }
     }
 
-    private fun getProgramForRaSizeEstimation(
+    private fun getProgramsForRaSizeEstimation(
         apfRamSize: Int,
-    ): Pair<Int, ByteArray> {
-        var overEstimatedProgramSize = 0
-        var program = byteArrayOf(0)
+        vararg packets: ByteArray,
+    ): List<Pair<Int, ByteArray>> {
         val apfConfig = getDefaultConfig()
         apfConfig.apfRamSize = apfRamSize
         val apfFilter = getApfFilter(apfConfig)
@@ -9095,8 +9094,18 @@ class ApfFilterTest {
             lp.addLinkAddress(LinkAddress(InetAddress.getByAddress(addr), 64))
         }
         apfFilter.setLinkProperties(lp)
-        program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+        ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
 
+        return packets.map { packet ->
+            apfFilter.processRawPacket(packet, packet.size)
+            val program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
+            Pair(apfFilter.overEstimatedProgramSize, program)
+        }
+    }
+
+    @IgnoreUpTo(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    @Test
+    fun testRaFilterSizeEstimation() {
         val ra1 = """
             333300000001f434f06452fe86dd60010c0000503afffe800000000000001cb6b5bc353b7cfdff0
             2000000000000000000000000000186000fab000000000000000000000000030440c00000070800
@@ -9104,8 +9113,6 @@ class ApfFilterTest {
             a018000000000000101f434f06452fe
         """.replace("\\s+".toRegex(), "").trim()
         val ra1Bytes = HexDump.hexStringToByteArray(ra1)
-        apfFilter.processRawPacket(ra1Bytes, ra1Bytes.size)
-        ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
 
         // Using scapy to generate packet:
         // eth = Ether(src="E8:9F:80:66:60:BC", dst="f2:9c:70:2c:39:5a")
@@ -9121,44 +9128,40 @@ class ApfFilterTest {
             000000000000000
         """.replace("\\s+".toRegex(), "").trim()
         val ra2Bytes = HexDump.hexStringToByteArray(ra2)
-        apfFilter.processRawPacket(ra2Bytes, ra2Bytes.size)
-        program = ApfTestHelpers.consumeInstalledProgram(apfController, installCnt = 1)
-        overEstimatedProgramSize = apfFilter.overEstimatedProgramSize
-        return Pair(overEstimatedProgramSize, program)
-    }
 
-    @IgnoreUpTo(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    @Test
-    fun testRaFilterSizeEstimation() {
-        val (overEstimatedProgramSize, _) = getProgramForRaSizeEstimation(apfRamSize = 8096)
-        val apfRam = overEstimatedProgramSize - 1 + ApfCounterTracker.Counter.totalSize()
-        val (_, program) = getProgramForRaSizeEstimation(apfRamSize = apfRam)
+        val estimates = getProgramsForRaSizeEstimation(8096, ra2Bytes, ra1Bytes)
+        val singleRaSize = estimates.first().first
+        val unrelaxedSize = estimates.last().first
+        val counterSize = ApfCounterTracker.Counter.totalSize()
 
-        val ra1 = """
-            333300000001f434f06452fe86dd60010c0000503afffe800000000000001cb6b5bc353b7cfdff0
-            2000000000000000000000000000186000fab000000000000000000000000030440c00000070800
-            00070800000000fdeed0c47546534400000000000000001802400000000708fd0c8be643ee00001
-            a018000000000000101f434f06452fe
-        """.replace("\\s+".toRegex(), "").trim()
+        // The unrelaxed estimate exceeds the budget, but shorter local branches fit both RAs.
+        val bothRaBudget = unrelaxedSize - 1
+        val (_, bothRaProgram) = getProgramsForRaSizeEstimation(
+            bothRaBudget + counterSize, ra1Bytes, ra2Bytes
+        ).last()
+        assertThat(bothRaProgram.size).isAtMost(bothRaBudget)
+        ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, bothRaProgram, ra1Bytes, DROPPED_RA)
+        ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, bothRaProgram, ra2Bytes, DROPPED_RA)
 
-        val ra2 = """
-            f29c702c395ae89f806660bc86dd6000000000483afffe800000000000000000000000000002ff0
-            200000000000000000000000000018600f6e3000801680000000000000168030440c0ffffffffff
-            ffffff0000000020020db800000000000000000000000018030000ffffffff20020db8cafe00000
-            000000000000000
-        """.replace("\\s+".toRegex(), "").trim()
-
+        val echoReply = ra1Bytes.copyOf().apply {
+            this[ApfConstants.ICMP6_TYPE_OFFSET] = 129.toByte()
+        }
         ApfTestHelpers.verifyProgramRun(
-            apfInterpreterVersion,
-            program,
-            HexDump.hexStringToByteArray(ra2),
-            DROPPED_RA
+            apfInterpreterVersion, bothRaProgram, echoReply, PASSED_IPV6_ICMP
         )
+        val differentRa = ra1Bytes.glitch(ApfConstants.IPV6_SRC_ADDR_OFFSET + 15)
         ApfTestHelpers.verifyProgramRun(
-            apfInterpreterVersion,
-            program,
-            HexDump.hexStringToByteArray(ra1),
-            PASSED_RA
+            apfInterpreterVersion, bothRaProgram, differentRa, PASSED_RA
+        )
+
+        // With room for a single RA filter, the most recently seen RA retains priority.
+        val (_, singleRaProgram) = getProgramsForRaSizeEstimation(
+            singleRaSize + counterSize, ra1Bytes, ra2Bytes
+        ).last()
+        assertThat(singleRaProgram.size).isAtMost(singleRaSize)
+        ApfTestHelpers.verifyProgramRun(apfInterpreterVersion, singleRaProgram, ra1Bytes, PASSED_RA)
+        ApfTestHelpers.verifyProgramRun(
+            apfInterpreterVersion, singleRaProgram, ra2Bytes, DROPPED_RA
         )
     }
 

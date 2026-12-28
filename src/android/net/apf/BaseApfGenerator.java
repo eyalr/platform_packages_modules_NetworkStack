@@ -608,11 +608,15 @@ public abstract class BaseApfGenerator {
          * @return size of instruction in bytes.
          */
         int size() {
+            return size(mTargetLabelSize);
+        }
+
+        private int size(int targetLabelSize) {
             if (mOpcode == Opcodes.LABEL) {
                 return 0;
             }
             int size = 1;
-            int indeterminateSize = calculateRequiredIndeterminateSize();
+            int indeterminateSize = calculateRequiredIndeterminateSize(targetLabelSize);
             for (IntImmediate imm : mIntImms) {
                 size += imm.getEncodingSize(indeterminateSize);
             }
@@ -623,6 +627,18 @@ public abstract class BaseApfGenerator {
                 size += mBytesImm.length;
             }
             return size;
+        }
+
+        private int localBranchSizeSavings(int instructionEnd) {
+            // PASS/DROP and undefined labels depend on what follows this fragment.
+            if (mTargetLabel >= -1) return 0;
+            final Instruction target = mLabels.get(mTargetLabel);
+            if (target == null) return 0;
+
+            final int distance = target.offset - instructionEnd;
+            final int targetLabelSize = calculateImmSize(distance, false);
+            if (targetLabelSize >= mTargetLabelSize) return 0;
+            return instructionEnd - offset - size(targetLabelSize);
         }
 
         /**
@@ -716,7 +732,11 @@ public abstract class BaseApfGenerator {
          * the instruction. This size will be stored in the immLen field.
          */
         private int calculateRequiredIndeterminateSize() {
-            int maxSize = mTargetLabelSize;
+            return calculateRequiredIndeterminateSize(mTargetLabelSize);
+        }
+
+        private int calculateRequiredIndeterminateSize(int targetLabelSize) {
+            int maxSize = targetLabelSize;
             for (IntImmediate imm : mIntImms) {
                 maxSize = Math.max(maxSize, imm.calculateIndeterminateSize());
             }
@@ -810,6 +830,23 @@ public abstract class BaseApfGenerator {
      */
     public int programLengthOverEstimate() {
         return updateInstructionOffsets();
+    }
+
+    /**
+     * Returns a size bound with savings from resolved local branches at or after
+     * {@code startOffset} in the unrelaxed program. Forward branch distances can only
+     * decrease during assembly, and backward offsets still require four bytes.
+     */
+    int programLengthOverEstimateWithLocalBranches(int startOffset) {
+        int instructionEnd = updateInstructionOffsets();
+        int size = instructionEnd;
+        for (int i = mInstructions.size() - 1; i >= 0; i--) {
+            final Instruction instruction = mInstructions.get(i);
+            if (instruction.offset < startOffset) break;
+            size -= instruction.localBranchSizeSavings(instructionEnd);
+            instructionEnd = instruction.offset;
+        }
+        return size;
     }
 
     /**

@@ -49,6 +49,7 @@ import java.nio.ByteBuffer
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 import org.junit.After
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -100,6 +101,35 @@ class ApfGeneratorTest {
         var gen = ApfV6Generator(apfInterpreterVersion, ramSize, clampSize)
         gen.addAllocateR0()
         assertFailsWith<IllegalInstructionException> { gen.addData(ByteArray(3) { 0x01 }) }
+    }
+
+    @Test
+    fun testLocalBranchSizeEstimate() {
+        val gen = ApfV4Generator(4, ramSize, clampSize)
+        val startOfFilters = gen.getUniqueLabel()
+        gen.addJump(startOfFilters).defineLabel(startOfFilters)
+        val filterOffset = gen.programLengthOverEstimate()
+
+        val nextFilter = gen.getUniqueLabel()
+        gen.addJumpIfR0Equals(256, nextFilter)
+            .addCountAndDrop(DROPPED_RA)
+            .defineLabel(nextFilter)
+            .addJump(PASS_LABEL)
+
+        val unrelaxedSize = gen.programLengthOverEstimate()
+        // The local jump and its comparison value both use two-byte immediates. The
+        // jump to the undefined counter trampoline and the PASS jump stay at four bytes.
+        assertEquals(
+            unrelaxedSize - 4, gen.programLengthOverEstimateWithLocalBranches(filterOffset)
+        )
+        assertEquals(unrelaxedSize - 8, gen.programLengthOverEstimateWithLocalBranches(0))
+        assertEquals(unrelaxedSize, gen.programLengthOverEstimate())
+
+        // Move the PASS target and resolve the counter trampoline before assembling.
+        repeat(256) { gen.addLoadImmediate(R0, 0) }
+        gen.addCountTrampoline()
+        val estimatedSize = gen.programLengthOverEstimateWithLocalBranches(filterOffset)
+        assertTrue(gen.generate().size <= estimatedSize)
     }
 
     @Test

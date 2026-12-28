@@ -202,6 +202,7 @@ import static android.net.apf.ApfCounterTracker.Counter.PASSED_LOW_POWER_STANDBY
 import static android.net.apf.ApfCounterTracker.Counter.PASSED_LOW_POWER_STANDBY_PORT_ALLOWED;
 import static android.net.apf.ApfCounterTracker.Counter.PASSED_MDNS;
 import static android.net.apf.ApfCounterTracker.Counter.PASSED_NON_IP_UNICAST;
+import static android.net.apf.ApfCounterTracker.Counter.PASSED_RA;
 import static android.net.apf.ApfCounterTracker.Counter.TOTAL_PACKETS;
 import static android.net.apf.BaseApfGenerator.MemorySlot;
 import static android.net.apf.BaseApfGenerator.Register.R0;
@@ -1569,12 +1570,6 @@ public class ApfFilter {
             filterLifetime = Math.max(0, filterLifetime);
             // Clamp filterLifetime to <= 65535, so it fits in 2 bytes.
             return Math.min(65535, filterLifetime);
-        }
-
-        int getRaProgramLengthOverEstimate(int timeSeconds) throws IllegalInstructionException {
-            final ApfV4GeneratorBase<?> gen = createApfGenerator();
-            generateFilter(gen, timeSeconds);
-            return gen.programLengthOverEstimate() - gen.getBaseProgramSize();
         }
 
         // Append a filter for this RA to {@code gen}. Jump to DROP_LABEL if it should be dropped.
@@ -4336,7 +4331,8 @@ public class ApfFilter {
 
             emitPrologue(gen, labelCheckMdnsQueryPayload, labelCheckMdnsReplyFilter);
 
-            int programLengthOverEstimate = gen.programLengthOverEstimate();
+            final int prologueSize = gen.programLengthOverEstimate();
+            int programLengthOverEstimate = prologueSize;
 
             // The default packet handling normally goes after the RA filters, but add it early to
             // include its length when estimating the total.
@@ -4423,22 +4419,52 @@ public class ApfFilter {
                 mMdnsReplyFilterFailOpen = true;
             }
 
+            final int reservedSuffixSize = programLengthOverEstimate - prologueSize;
+            boolean hasAdditionalRaFilters = false;
             for (Ra ra : mRas) {
                 // skip filter if it has expired.
                 if (ra.getRemainingFilterLft(timeSeconds) <= 0) continue;
-                programLengthOverEstimate += ra.getRaProgramLengthOverEstimate(timeSeconds);
+                final ApfV4GeneratorBase<?> raGen = createApfGenerator();
+                ra.generateFilter(raGen, timeSeconds);
+                final int raBaseSize = raGen.getBaseProgramSize();
+                int raSize = hasAdditionalRaFilters
+                        ? raGen.programLengthOverEstimateWithLocalBranches(raBaseSize)
+                        : raGen.programLengthOverEstimate();
+                raSize -= raBaseSize;
+                final boolean retryWithTighterEstimate = !hasAdditionalRaFilters
+                        && programLengthOverEstimate + raSize > mMaximumApfProgramSize;
+                if (retryWithTighterEstimate) {
+                    // Reclaim space from local jumps in the assembled RA filters and the
+                    // candidate. Keep the prologue and the default/mDNS reservations.
+                    programLengthOverEstimate =
+                            gen.programLengthOverEstimateWithLocalBranches(prologueSize)
+                                    + reservedSuffixSize;
+                    raSize = raGen.programLengthOverEstimateWithLocalBranches(raBaseSize)
+                            - raBaseSize;
+                }
+                programLengthOverEstimate += raSize;
                 // Stop if we get too big.
                 if (programLengthOverEstimate > mMaximumApfProgramSize) {
                     Log.i(TAG, "Past maximum program size, skipping RAs");
                     break;
                 }
 
+                if (retryWithTighterEstimate) {
+                    // Reuse the default handling budget to pass non-RAs before the extra filters.
+                    gen.addLoad8intoR0(ICMP6_TYPE_OFFSET).addCountAndPassIfR0NotEquals(
+                            ICMPV6_ROUTER_ADVERTISEMENT, PASSED_IPV6_ICMP);
+                    hasAdditionalRaFilters = true;
+                }
                 ra.generateFilter(gen, timeSeconds);
                 programMinLft = Math.min(programMinLft, ra.getRemainingFilterLft(timeSeconds));
                 rasToFilter.add(ra);
             }
 
-            gen.addDefaultPacketHandling();
+            if (hasAdditionalRaFilters) {
+                gen.addCountAndPass(PASSED_RA).addCountTrampoline();
+            } else {
+                gen.addDefaultPacketHandling();
+            }
             if (enableMdns4Offload() || enableMdns6Offload()) {
                 generateMdnsQueryOffload((ApfV6GeneratorBase<?>) gen, labelCheckMdnsQueryPayload,
                         mNumOfMdnsRuleToOffload);
